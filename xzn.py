@@ -6416,6 +6416,9 @@ class OwnFrame:
             ok = True
         else:
             ok = _x11_set_decorations(self.win, False)
+            if ok and not getattr(self, "_watching", False):
+                self._watching = True
+                _x11_watch_map(self.win, lambda: self.frameless)
         if not ok:
             self.enabled = False
             return
@@ -6641,9 +6644,74 @@ def _win_minimize(root):
     ctypes.windll.user32.ShowWindow(_win_hwnd(root), 6)    # SW_MINIMIZE
 
 
+_X11_FRAME_IGNORED = False     # the window manager drew its frame anyway
+
+
+def _x11_frame_top(root):
+    """Height of the window manager's title bar above the window
+    (_NET_FRAME_EXTENTS), or None if unknown."""
+    import ctypes
+    import ctypes.util
+    x = ctypes.CDLL(ctypes.util.find_library("X11"))
+    x.XOpenDisplay.restype = ctypes.c_void_p
+    x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x.XInternAtom.restype = ctypes.c_ulong
+    x.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+    x.XGetWindowProperty.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long, ctypes.c_long, ctypes.c_int,
+        ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p)]
+    x.XFree.argtypes = x.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    dpy = x.XOpenDisplay(None)
+    if not dpy:
+        return None
+    try:
+        win = _x11_wrapper(x, dpy, root)
+        if not win:
+            return None
+        atom = x.XInternAtom(dpy, b"_NET_FRAME_EXTENTS", 1)
+        if not atom:
+            return None
+        t, fmt, n, after, data = (ctypes.c_ulong(), ctypes.c_int(), ctypes.c_ulong(),
+                                  ctypes.c_ulong(), ctypes.c_void_p())
+        x.XGetWindowProperty(dpy, win, atom, 0, 4, 0, 0, ctypes.byref(t), ctypes.byref(fmt),
+                             ctypes.byref(n), ctypes.byref(after), ctypes.byref(data))
+        if not data.value or n.value < 4:
+            return None
+        top = ctypes.cast(data, ctypes.POINTER(ctypes.c_ulong))[2]
+        x.XFree(data)
+        return int(top)
+    finally:
+        x.XCloseDisplay(dpy)
+
+
+def _x11_wrapper(x, dpy, root):
+    """Tk's outer (wrapper) window: the parent of the window Tk draws in.
+    ("wm frame" would name the window manager's own frame once the window
+    is shown, where the hint does nothing - that was the problem under
+    GNOME.)"""
+    import ctypes
+    x.XQueryTree.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+                             ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p),
+                             ctypes.POINTER(ctypes.c_uint)]
+    x.XFree.argtypes = [ctypes.c_void_p]
+    root.update_idletasks()
+    inner = root.winfo_id()
+    r_, parent, kids, n = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_void_p(), ctypes.c_uint()
+    if inner and x.XQueryTree(dpy, inner, ctypes.byref(r_), ctypes.byref(parent),
+                              ctypes.byref(kids), ctypes.byref(n)):
+        if kids.value:
+            x.XFree(kids)
+        if parent.value and parent.value != r_.value:
+            return parent.value
+    return int(root.wm_frame(), 16)
+
+
 def _x11_set_decorations(root, on):
     """Ask the window manager to draw (on=True) or hide its frame.
     Returns False if that is not possible here."""
+    if not on and _X11_FRAME_IGNORED:
+        return False
     import ctypes
     import ctypes.util
     lib = ctypes.util.find_library("X11")
@@ -6657,12 +6725,13 @@ def _x11_set_decorations(root, on):
     x.XChangeProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
                                   ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
     x.XFlush.argtypes = x.XCloseDisplay.argtypes = [ctypes.c_void_p]
-    root.update_idletasks()
-    win = int(root.wm_frame(), 16)
     dpy = x.XOpenDisplay(None)
-    if not dpy or not win:
+    if not dpy:
         return False
     try:
+        win = _x11_wrapper(x, dpy, root)
+        if not win:
+            return False
         atom = x.XInternAtom(dpy, b"_MOTIF_WM_HINTS", 0)
         # flags = MWM_HINTS_DECORATIONS; decorations = 1 (all) or 0 (none)
         hints = (ctypes.c_ulong * 5)(2, 0, 1 if on else 0, 0, 0)
@@ -6671,6 +6740,22 @@ def _x11_set_decorations(root, on):
     finally:
         x.XCloseDisplay(dpy)
     return True
+
+
+def _x11_watch_map(win, is_frameless):
+    """Repeat the no-frame hint whenever the window is shown: some window
+    managers (GNOME) only look at it then."""
+    def on_map(event):
+        if event.widget is win and is_frameless():
+            win.after(30, lambda: _x11_try(win))
+    win.bind("<Map>", on_map, add="+")
+
+
+def _x11_try(win):
+    try:
+        _x11_set_decorations(win, False)
+    except Exception as e:
+        print(f"[XZN] Window frame: {e}")
 
 
 def _mac_titlebar(root, color):
@@ -6988,6 +7073,11 @@ class App:
                 self.root.after(30, self._win_app_window)
             if IS_MAC and self._custom_frame:
                 self.root.after(30, self._apply_frame)
+            if not IS_MAC and not IS_WINDOWS:
+                _x11_watch_map(self.root, lambda: self._frameless)
+                if self._frameless:
+                    self.root.after(80, lambda: _x11_try(self.root))
+                    self.root.after(900, self._x11_check_frame)
         except Exception:
             _log_swallowed()
 
@@ -7963,6 +8053,28 @@ class App:
         except Exception:
             _log_swallowed()
 
+    def _x11_check_frame(self):
+        """Linux: if the window manager still draws its own title bar,
+        two bars would sit on top of each other. Then switch to the system
+        title bar (and remember that; Ctrl+Shift+T tries again)."""
+        global _X11_FRAME_IGNORED
+        try:
+            top = _x11_frame_top(self.root)
+        except Exception as e:
+            print(f"[XZN] Window frame check: {e}")
+            return
+        if self._frameless and top:
+            print(f"[XZN] The window manager keeps its title bar ({top} px): "
+                  f"using the system title bar")
+            _X11_FRAME_IGNORED = True
+            self._custom_frame = False
+            self._persist_settings()
+            for frame in getattr(self, "_own_frames", []):
+                if _alive(frame.win):
+                    frame.enable(False)
+            self._rebuild_ui()
+            self._fit_full_window(width=self.root.winfo_width() or None)
+
     def _win_app_window(self):
         try:
             _win_make_app_window(self.root)
@@ -7982,7 +8094,12 @@ class App:
 
     def toggle_custom_frame(self):
         """Ctrl+Shift+T: XZN title bar <-> system title bar."""
+        global _X11_FRAME_IGNORED
         self._custom_frame = not self._custom_frame
+        if self._custom_frame:
+            _X11_FRAME_IGNORED = False         # try again when asked to
+            if not IS_MAC and not IS_WINDOWS:
+                self.root.after(900, self._x11_check_frame)
         self._persist_settings()
         for frame in getattr(self, "_own_frames", []):
             if _alive(frame.win):

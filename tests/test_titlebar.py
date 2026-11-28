@@ -159,4 +159,18 @@ with mock.patch.object(xzn, "OwnFrame") as OF:
     with mock.patch.object(xzn, "_alive", return_value=True), mock.patch.object(app, "_rebuild_ui"):
         app.toggle_custom_frame()
     check(OF.return_value.enable.call_args.args == (False,), "Ctrl+Shift+T switches open tool windows too")
+# Linux: window manager keeps its own title bar anyway -> no double bar
+app._custom_frame = True
+with mock.patch.object(app, "_fit_full_window"):
+    app._rebuild_ui()
+with mock.patch.object(xzn, "_x11_frame_top", return_value=37), mock.patch.object(app, "_fit_full_window"):
+    app._x11_check_frame()
+check(not app._custom_frame and app._ui_tbar is None and xzn._X11_FRAME_IGNORED
+      and json.load(open(xzn.SETTINGS_PATH))["custom_frame"] is False,
+      "GNOME keeps its title bar: XZN switches to the system bar instead of showing two")
+with mock.patch.object(app, "_fit_full_window"), mock.patch.object(xzn, "_x11_frame_top", return_value=0):
+    app.toggle_custom_frame()
+    check(app._custom_frame and not xzn._X11_FRAME_IGNORED, "Ctrl+Shift+T tries the own title bar again")
+    app._x11_check_frame()
+    check(app._custom_frame, "no system title bar found: own bar stays")
 print("ALL PASS" if ok else "SOME FAILED")
