@@ -41,6 +41,9 @@ Xenon-Zones (XZN) is a lightweight, cross-platform media player for Windows, Lin
 - Auto-saves playlist and settings on every change
 
 **Interface**
+- Own title bars in the theme colors for the player and all its windows
+  (Ctrl+Shift+T or right-click on the title bar switches back to the system title bar)
+- Three button styles: Classic, Flat and Outline (in the color scheme window)
 - Mini player (click the XZN logo or press Ctrl+W)
 - Media key support
 - Custom accent colors, alpha transparency and background images (including animated GIF / WebP)
