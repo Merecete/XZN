@@ -8083,7 +8083,14 @@ class App:
             e = self._edge()
             min_w = self._main_frame.winfo_reqwidth() + 2 * e
             if width:
-                min_w = min(min_w, width)       # never push the window wider
+                if self._pl_hidden:
+                    # hidden playlist: the window may stay narrower than
+                    # the playlist buttons need (never pushed wider)
+                    min_w = min(min_w, width)
+                else:
+                    # playlist shown: at least as wide as its buttons need,
+                    # otherwise unchanged
+                    width = max(width, min_w)
             req_h = self._main_frame.winfo_reqheight() + e
             min_h = req_h if self._pl_hidden else max(700, req_h)
             self._full_minsize = (min_w, min_h)

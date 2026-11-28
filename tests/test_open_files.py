@@ -36,6 +36,9 @@ with mock.patch.object(xzn, "_instance_port", return_value=port + 1):
 # ---------------------------------------------------------------- open = play
 xzn.ensure_sample_track = lambda: None
 with mock.patch.object(xzn.Player, "start"):
+    # sizes below without the own title bar's margin (see test_titlebar.py)
+    _load = xzn.load_settings
+    xzn.load_settings = lambda *a, **k: dict(_load(*a, **k), custom_frame=False)
     app = xzn.App()
 app.playlist[:] = [a]
 with mock.patch.object(app, "play_index") as pi, mock.patch.object(app, "_probe_durations_async"):
@@ -69,5 +72,21 @@ check(app.root.geometry.call_args.args == ("610x380",) and app.root.minsize.call
       f"hiding the playlist keeps the width {app.root.geometry.call_args}")
 app._main_frame.winfo_reqheight.return_value = 600
 app.toggle_playlist()
-check(app.root.geometry.call_args.args == ("610x800",), f"showing it again keeps the width {app.root.geometry.call_args}")
+check(app.root.geometry.call_args.args == ("660x800",),
+      f"showing it again: wide enough for the playlist buttons {app.root.geometry.call_args}")
+# narrowed while hidden -> showing the playlist widens just enough for its buttons
+app._pl_hidden = False
+app.root.winfo_width.return_value = 600
+app._main_frame.winfo_reqwidth.return_value = 560
+app._main_frame.winfo_reqheight.return_value = 380
+app.toggle_playlist()                        # hide
+check(app.root.minsize.call_args.args[0] == 560, "hidden: still as narrow as the buttons allow")
+app.root.winfo_width.return_value = 470      # user narrows the window further
+app._main_frame.winfo_reqwidth.return_value = 470
+app.toggle_playlist()                        # show: buttons need 560 again
+app._main_frame.winfo_reqwidth.return_value = 560
+app._main_frame.winfo_reqheight.return_value = 600
+app._fit_full_window(width=470, height=800)
+check(app.root.geometry.call_args.args[0].startswith("560x") and app.root.minsize.call_args.args[0] == 560,
+      f"shown again: window widens to fit the playlist buttons {app.root.geometry.call_args}")
 print("ALL PASS" if ok else "SOME FAILED")

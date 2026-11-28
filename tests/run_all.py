@@ -19,9 +19,13 @@ for path in tests:
     name = os.path.basename(path)
     start = time.time()
     proc = subprocess.run([sys.executable, path], capture_output=True, text=True, cwd=HERE)
-    status = "ok" if proc.returncode == 0 else "FAILED"
+    out = proc.stdout + proc.stderr
+    # a test fails when it crashes OR when one of its checks printed FAIL
+    bad = proc.returncode != 0 or "SOME FAILED" in out or any(
+        l.startswith("FAIL ") for l in out.splitlines())
+    status = "FAILED" if bad else "ok"
     print(f"{status:7} {name:32} {time.time() - start:5.1f}s")
-    if proc.returncode != 0:
+    if bad:
         failed.append(name)
         lines = [l for l in (proc.stdout + proc.stderr).splitlines()
                  if l.startswith(("FAIL", "Traceback", "  File", "    ")) or "Error" in l]
