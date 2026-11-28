@@ -971,26 +971,69 @@ OWN_FRAMES = False
 
 
 class XToplevel(tk.Toplevel):
-    """Window of XZN (Info, CD, EQ, Video, ...). With XZN's own title bars
-    it never shows the system frame, not even for a moment: on Windows the
-    frame is off before the window first appears; on Linux the window is
-    created hidden, gets the no-frame hint and only then is shown (GNOME
-    would otherwise draw its title bar first and remove it a moment later)."""
+    """Window of XZN (Info, CD, EQ, Video, ...). It stays hidden while it
+    is being built and appears only once, complete: with its title row,
+    without the system frame (XZN's own title bars) and at its final
+    place. Otherwise it would show up at a default spot, jump to the
+    middle, grow by the title row and lose its frame, all visibly."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        if not OWN_FRAMES or IS_MAC:
-            return
+        self._xzn_pending = True            # not shown yet
+        self._xzn_place = None              # (x, y, w, h) asked for while hidden
+        tk.Toplevel.withdraw(self)
+        if OWN_FRAMES and not IS_MAC:
+            try:
+                if IS_WINDOWS:
+                    self.overrideredirect(True)
+                else:
+                    self.update_idletasks()  # creates the window, still hidden
+                    _x11_set_decorations(self, False)
+            except Exception as e:
+                print(f"[XZN] Window frame (new window): {e}")
+        # Runs once the code that opens the window has finished.
+        self.after(0, self._xzn_reveal)
+
+    def withdraw(self):
+        self._xzn_pending = False           # the window keeps itself hidden
+        return tk.Toplevel.withdraw(self)
+
+    def deiconify(self):
+        self._xzn_pending = False
+        return tk.Toplevel.deiconify(self)
+
+    def geometry(self, spec=None):
+        if spec and self._xzn_pending:
+            m = re.fullmatch(r"\+(-?\d+)\+(-?\d+)", str(spec))
+            if m:
+                try:
+                    self._xzn_place = (int(m.group(1)), int(m.group(2)),
+                                       self.winfo_reqwidth(), self.winfo_reqheight())
+                except Exception:
+                    self._xzn_place = None
+        return tk.Toplevel.geometry(self, spec)
+
+    wm_geometry = geometry
+
+    def _xzn_reveal(self):
         try:
-            if IS_WINDOWS:
-                self.overrideredirect(True)
-            else:
-                self.withdraw()
-                self.update_idletasks()      # creates the window, still hidden
-                _x11_set_decorations(self, False)
-                self.deiconify()             # shown at the next idle moment
+            if not self._xzn_pending or not self.winfo_exists():
+                return
+            self._xzn_pending = False
+            self.update_idletasks()
+            if self._xzn_place:
+                # The window was centered before it got its title row:
+                # keep it centered at its final size.
+                x, y, w0, h0 = self._xzn_place
+                dw = self.winfo_reqwidth() - w0
+                dh = self.winfo_reqheight() - h0
+                tk.Toplevel.geometry(self, f"+{max(0, x - dw // 2)}+{max(0, y - dh // 2)}")
+            tk.Toplevel.deiconify(self)
+            if OWN_FRAMES and IS_WINDOWS:
+                self.lift()
+                self.focus_force()          # frameless windows get no focus by themselves
         except Exception as e:
-            print(f"[XZN] Window frame (new window): {e}")
+            print(f"[XZN] Showing window: {e}")
 
 
 def _wclass(w):
@@ -2870,6 +2913,8 @@ class VideoWindow:
 
             # First show ever? Place next to the main window.
             self._position_next_to_main()
+            if self._last_xy is not None:
+                self._restore_xy(self._last_xy)     # place it before it appears
 
             self.win.deiconify()
             self.win.lift()
@@ -6943,6 +6988,33 @@ def _x11_wrapper(x, dpy, root):
     return int(root.wm_frame(), 16)
 
 
+def _x11_hints(x, dpy, win, atom):
+    """The window's current _MOTIF_WM_HINTS as a list, or None."""
+    import ctypes
+    try:
+        x.XGetWindowProperty.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long, ctypes.c_long,
+            ctypes.c_int, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p)]
+        x.XFree.argtypes = [ctypes.c_void_p]
+        t, fmt, n, after = ctypes.c_ulong(), ctypes.c_int(), ctypes.c_ulong(), ctypes.c_ulong()
+        data = ctypes.c_void_p()
+        if x.XGetWindowProperty(dpy, win, atom, 0, 5, 0, 0, ctypes.byref(t), ctypes.byref(fmt),
+                                ctypes.byref(n), ctypes.byref(after), ctypes.byref(data)) != 0:
+            return None
+        if not data.value:
+            return None
+        try:
+            if fmt.value != 32 or not n.value:
+                return None
+            arr = ctypes.cast(data, ctypes.POINTER(ctypes.c_ulong))
+            return [arr[i] for i in range(n.value)]
+        finally:
+            x.XFree(data)
+    except Exception:
+        return None
+
+
 def _x11_set_decorations(root, on):
     """Ask the window manager to draw (on=True) or hide its frame.
     Returns False if that is not possible here."""
@@ -6970,7 +7042,10 @@ def _x11_set_decorations(root, on):
             return False
         atom = x.XInternAtom(dpy, b"_MOTIF_WM_HINTS", 0)
         # flags = MWM_HINTS_DECORATIONS; decorations = 1 (all) or 0 (none)
-        hints = (ctypes.c_ulong * 5)(2, 0, 1 if on else 0, 0, 0)
+        want = [2, 0, 1 if on else 0, 0, 0]
+        if _x11_hints(x, dpy, win, atom) == want:
+            return True                 # already so: don't make the WM look again
+        hints = (ctypes.c_ulong * 5)(*want)
         x.XChangeProperty(dpy, win, atom, atom, 32, 0, hints, 5)
         x.XFlush(dpy)
     finally:
