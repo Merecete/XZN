@@ -74,9 +74,26 @@ with mock.patch.object(xzn, "IS_WINDOWS", True):
           "Windows: window turned back into a normal taskbar window")
 
 # macOS: native bar in the theme color, no own bar
-with mock.patch.object(xzn, "IS_MAC", True), mock.patch.object(xzn, "_mac_titlebar") as mt:
+with mock.patch.object(xzn, "IS_MAC", True), mock.patch.object(xzn, "_mac_fullsize", return_value=True) as mf, \
+     mock.patch.object(app, "_fit_full_window"):
+    xzn.tk.Label.reset_mock()
+    app._rebuild_ui()
+    check(mf.call_args.args[1] is True and app._ui_tbar is not None,
+          "macOS: content under the transparent title bar, own title row")
+    check(any(c.kwargs.get("text") == "XZN" for c in xzn.tk.Label.call_args_list),
+          "macOS: XZN centered in the title row (window buttons stay macOS ones)")
+    mf.return_value = False
     app._apply_frame()
-    check(mt.call_args.args[1] == app.palette["BG"], "macOS: title bar in the theme color")
+    check(not app._custom_frame and app._ui_tbar is None, "macOS: not possible -> normal title bar, no second row")
+    app._custom_frame = True
+    mf.return_value = True
+    macwin = mock.MagicMock(); macwin.grid_slaves.return_value = []; macwin.pack_slaves.return_value = []
+    fr = xzn.OwnFrame(macwin, app.palette, "INFO")
+    fr.enable(True)
+    fr._mac()
+    check(fr.row is not None and mf.call_args.args == (macwin, True), "macOS: tool windows get the title row too")
+with mock.patch.object(app, "_fit_full_window"):
+    app._rebuild_ui()
 
 # switch to the system title bar and back
 with mock.patch.object(xzn, "_x11_set_decorations", return_value=True) as xd, \
@@ -173,4 +190,9 @@ with mock.patch.object(app, "_fit_full_window"), mock.patch.object(xzn, "_x11_fr
     check(app._custom_frame and not xzn._X11_FRAME_IGNORED, "Ctrl+Shift+T tries the own title bar again")
     app._x11_check_frame()
     check(app._custom_frame, "no system title bar found: own bar stays")
+# windows found later: F1 overview and tag editor get the row too
+with mock.patch.object(app, "_own_frame") as of, mock.patch.object(xzn, "ShortcutsWindow"):
+    app._help_win = None
+    app.toggle_shortcuts()
+    check(of.call_args.args[1] == "SHORTCUTS", "F1 overview has XZN's own title row")
 print("ALL PASS" if ok else "SOME FAILED")

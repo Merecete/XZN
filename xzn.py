@@ -3124,6 +3124,7 @@ def show_license_window(parent, palette, app=None):
         except Exception:
             _log_swallowed()
         app._license_win = win
+        app._own_frame(win, "LICENSES", resizable=True)
 
     try:
         win.focus_set()
@@ -6403,9 +6404,16 @@ class OwnFrame:
 
     def _mac(self):
         try:
-            _mac_titlebar(self.win, self.win.cget("bg") if self.enabled else None)
+            ok = _mac_fullsize(self.win, self.enabled)
         except Exception as e:
             print(f"[XZN] macOS title bar ({self.title}): {e}")
+            ok = False
+        if self.enabled and ok:
+            if self.row is None:
+                self._build_row()
+        elif self.row is not None:
+            self.row.destroy()
+            self.row = None
 
     def _frame_off(self):
         if self.win.grid_slaves():
@@ -6456,8 +6464,9 @@ class OwnFrame:
         """New color scheme: rebuild the title row in the new colors."""
         self.p = palette
         if IS_MAC:
-            if self.enabled:
-                self.win.after(60, self._mac)
+            if self.row is not None:
+                self.row.destroy()
+                self._build_row()
             return
         if not self.frameless:
             return
@@ -6496,11 +6505,18 @@ class OwnFrame:
     def _build_row(self):
         p = self.p
         first = self.win.pack_slaves()
-        row = tk.Frame(self.win, bg=p["PANEL"], height=24)
+        # macOS: as high as its title bar, which now lies over this row
+        row = tk.Frame(self.win, bg=p["PANEL"], height=28 if IS_MAC else 24)
         row.pack(side="top", fill="x", **({"before": first[0]} if first else {}))
         row.pack_propagate(False)
         self.row = row
         parts = [row]
+        if IS_MAC:                     # the window's own buttons sit on the left
+            parts.append(title_label(row, p, self.title))
+            for w in parts:
+                w.bind("<ButtonPress-1>", self._press)
+                w.bind("<B1-Motion>", self._drag)
+            return
         img = titlebar_icon(14)
         if img is not None:
             self._icon = ImageTk.PhotoImage(img)
@@ -6758,10 +6774,12 @@ def _x11_try(win):
         print(f"[XZN] Window frame: {e}")
 
 
-def _mac_titlebar(root, color):
-    """macOS: native title bar transparent and in the theme color, title
-    centered as usual, in light or dark text to match (color=None: back
-    to normal). Returns False on failure."""
+def _mac_fullsize(win, on):
+    """macOS: the window content reaches up under a transparent title bar
+    (the red / yellow / green buttons stay where they are), so XZN can
+    draw its own title row there. on=False: normal title bar again.
+    Uses Tk's own option where it has one (newer Tk), the macOS window
+    functions otherwise. Returns False if the window was not found."""
     import ctypes
     import ctypes.util
     objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
@@ -6779,10 +6797,10 @@ def _mac_titlebar(root, color):
         p = msg(ns, b"UTF8String", restype=ctypes.c_char_p) if ns else None
         return p.decode("utf-8", "replace") if p else ""
 
-    root.update_idletasks()
+    win.update_idletasks()
     app = msg(objc.objc_getClass(b"NSApplication"), b"sharedApplication")
     windows = msg(app, b"windows")
-    title = root.title()
+    title = win.title()
     target = None
     for i in range(msg(windows, b"count", restype=ctypes.c_ulong)):
         w = msg(windows, b"objectAtIndex:", i, argtypes=[ctypes.c_ulong])
@@ -6791,21 +6809,20 @@ def _mac_titlebar(root, color):
             break
     if not target:
         return False
-    on = color is not None
+    FULLSIZE = 1 << 15                       # NSWindowStyleMaskFullSizeContentView
+    try:                                     # Tk 8.7 / 9: Tk knows about it
+        bits = ["titled", "closable", "miniaturizable"]
+        if any(win.resizable()):
+            bits.append("resizable")
+        if on:
+            bits.append("fullsizecontentview")
+        win.wm_attributes("-stylemask", " ".join(bits))
+    except Exception:                        # Tk 8.6: set the style directly
+        mask = msg(target, b"styleMask", restype=ctypes.c_ulong)
+        mask = (mask | FULLSIZE) if on else (mask & ~FULLSIZE)
+        msg(target, b"setStyleMask:", mask, restype=None, argtypes=[ctypes.c_ulong])
     msg(target, b"setTitlebarAppearsTransparent:", on, restype=None, argtypes=[ctypes.c_bool])
-    appearance = None
-    if on:
-        name = b"NSAppearanceNameDarkAqua" if luminance(color) < 0.5 else b"NSAppearanceNameAqua"
-        ns_name = msg(objc.objc_getClass(b"NSString"), b"stringWithUTF8String:", name,
-                      argtypes=[ctypes.c_char_p])
-        appearance = msg(objc.objc_getClass(b"NSAppearance"), b"appearanceNamed:", ns_name,
-                         argtypes=[ctypes.c_void_p])
-    msg(target, b"setAppearance:", appearance, restype=None, argtypes=[ctypes.c_void_p])
-    if on:
-        r, g, b = (v / 255.0 for v in hex_to_rgb(color))
-        ns_color = msg(objc.objc_getClass(b"NSColor"), b"colorWithSRGBRed:green:blue:alpha:",
-                       r, g, b, 1.0, argtypes=[ctypes.c_double] * 4)
-        msg(target, b"setBackgroundColor:", ns_color, restype=None, argtypes=[ctypes.c_void_p])
+    msg(target, b"setTitleVisibility:", 1 if on else 0, restype=None, argtypes=[ctypes.c_long])
     return True
 
 
@@ -7545,6 +7562,7 @@ class App:
         if self._help_win is not None and self._help_win.is_alive():
             self._help_win.close()
             self._help_win = ShortcutsWindow(self.root, self)
+            self._own_frame(self._help_win.win, "SHORTCUTS")
 
         self._hero_size = (0, 0)
         self.root.after(40, self._render_bg)
@@ -7671,10 +7689,10 @@ class App:
         # Top panel: with XZN's own title bar it holds a slim title row
         # (icon, minimize, close) right above the INFO / BG row.
         top = tk.Frame(self._main_frame, bg=p["PANEL"])
-        top.pack(fill="x", padx=8, pady=(8, 4))
+        top.pack(fill="x", padx=8, pady=(0 if (IS_MAC and self._custom_frame) else 8, 4))
         self._ui_top = top
         self._ui_tbar = None
-        if self._custom_frame and not IS_MAC:
+        if self._custom_frame:
             self._build_titlebar(top, p)
 
         hdr = tk.Frame(top, bg=p["PANEL"], height=44 if self._ui_tbar is None else 38)
@@ -8009,6 +8027,17 @@ class App:
         bar.pack(fill="x", pady=(5, 0))
         self._ui_tbar = bar
         parts = [bar, top]
+        if IS_MAC:
+            # macOS: the window's red / yellow / green buttons sit at the
+            # top left over this row; only the centered name is ours
+            tk.Frame(bar, bg=p["PANEL"], width=1, height=18).pack(side="left")
+            parts.append(title_label(bar, p, "XZN"))
+            for w in parts:
+                w.bind("<ButtonPress-1>", self._tbar_press)
+                w.bind("<B1-Motion>", self._tbar_drag)
+                w.bind("<Button-2>", self._tbar_menu)
+                w.bind("<Control-Button-1>", self._tbar_menu)
+            return
         img = titlebar_icon(16)
         if img is not None:
             self._tbar_icon = ImageTk.PhotoImage(img)
@@ -8112,9 +8141,14 @@ class App:
         on = self._custom_frame
         if IS_MAC:
             try:
-                _mac_titlebar(self.root, p["BG"] if on else None)
+                ok = _mac_fullsize(self.root, on)
             except Exception as e:
                 print(f"[XZN] macOS title bar: {e}")
+                ok = False
+            if on and not ok and not starting and self._ui_tbar is not None:
+                # not possible here: system title bar, no second row
+                self._custom_frame = False
+                self._rebuild_ui()
             return
         frameless = False
         if IS_WINDOWS:
@@ -8538,6 +8572,7 @@ class App:
             _log_swallowed()
         try:
             self._tag_win = TagEditorWindow(self.root, self, path)
+            self._own_frame(self._tag_win.win, "EDIT TAGS")
         except Exception as e:
             print(f"[XZN] Tag editor failed: {e}")
             messagebox.showerror("Tag editor",
@@ -9084,6 +9119,7 @@ class App:
             self._help_win = None
         else:
             self._help_win = ShortcutsWindow(self.root, self)
+            self._own_frame(self._help_win.win, "SHORTCUTS")
             self._apply_alpha_to_windows()
         return "break"
 
