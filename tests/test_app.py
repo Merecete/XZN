@@ -13,6 +13,10 @@ json.dump({"playlist": [os.path.join(HOME, f"{n}.mp3") for n in ("one", "two", "
            "track_durations": {os.path.join(HOME, "two.mp3"): 100.0}},
           open(xzn.SETTINGS_PATH, "w"))
 xzn.ensure_sample_track = lambda: None
+# The size checks below are about the layout with the system title bar;
+# XZN's own title bar (and its resize margin) is tested in test_titlebar.py.
+_load = xzn.load_settings
+xzn.load_settings = lambda *a, **k: dict(_load(*a, **k), custom_frame=False)
 app = xzn.App()
 ok = True
 def check(c, m):

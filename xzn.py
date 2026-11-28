@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Xenon-Zones (XZN) v1.1.5
+Xenon-Zones (XZN) v1.2.0
 ========================
 A lightweight media player in classic Winamp style.
 
@@ -228,7 +228,7 @@ threading.Thread(target=_load_scipy, name="xzn-scipy", daemon=True).start()
 
 
 APP_NAME = "Xenon-Zones"
-VERSION = "1.1.5"
+VERSION = "1.2.0"
 SAMPLE_RATE = 44100
 VIDEO_W, VIDEO_H = 624, 351
 ANALYZER_BARS = 32
@@ -620,6 +620,7 @@ def load_settings():
         "replaygain": True,
         "viz_style": 0,
         "playlist_hidden": False,
+        "custom_frame": True,
         "volume": 85,
         "balance": 50,
         "resume": None,
@@ -671,6 +672,9 @@ def load_settings():
             ph = data.get("playlist_hidden")
             if isinstance(ph, bool):
                 defaults["playlist_hidden"] = ph
+            cf = data.get("custom_frame")
+            if isinstance(cf, bool):
+                defaults["custom_frame"] = cf
             for key in ("volume", "balance"):
                 v = data.get(key)
                 if isinstance(v, (int, float)) and not isinstance(v, bool):
@@ -704,6 +708,7 @@ def save_settings(state):
             "playlist_hidden": bool(state.get("playlist_hidden", False)),
             "volume": int(state.get("volume", 85)),
             "balance": int(state.get("balance", 50)),
+            "custom_frame": bool(state.get("custom_frame", True)),
             "resume": state.get("resume"),
             "cd": dict(state.get("cd") or {}),
         }
@@ -2798,6 +2803,8 @@ class VideoWindow:
                 self.win.attributes("-alpha", 1.0)
             except Exception:
                 _log_swallowed()
+            if getattr(self, "frame", None) is not None:
+                self.frame.suspend()
             self.win.attributes("-fullscreen", True)
             self._fullscreen = True
             # Keyboard focus to the video, so Space, arrows etc. work.
@@ -2811,6 +2818,8 @@ class VideoWindow:
         self._hide_osd()
         try:
             self.win.attributes("-fullscreen", False)
+            if getattr(self, "frame", None) is not None:
+                self.frame.resume()
             self.win.geometry(self._normal_geometry)
             try:
                 self.win.attributes("-alpha", 1.0)
@@ -3271,6 +3280,7 @@ SHORTCUTS = [
         ("C",           "Color scheme"),
         ("F",           "Video fullscreen on / off"),
         ("Ctrl+W",      "Mini player on / off"),
+        ("Ctrl+Shift+T", "XZN title bar / system title bar"),
         ("Esc",         "Close window / leave fullscreen"),
         ("F1",          "This overview"),
     ]),
@@ -3631,6 +3641,11 @@ def draw_icon(name, size, color):
             d.ellipse(box(cx - 8, cy - 8, cx + 8, cy + 8), fill=clear)
         d.ellipse(box(58, 60, 100, 102), fill=clear)
         d.ellipse(box(50, 52, 66, 68), fill=clear)
+    elif name == "minimize":
+        d.rectangle(box(22, 58, 78, 66), fill=rgb)
+    elif name == "close":
+        d.line(P((24, 24), (76, 76)), fill=rgb, width=max(1, int(w * 0.8)))
+        d.line(P((76, 24), (24, 76)), fill=rgb, width=max(1, int(w * 0.8)))
     return img.resize((size, size), Image.Resampling.LANCZOS)
 
 
@@ -6306,6 +6321,409 @@ def send_to_running_instance(files, wait=3.0):
             time.sleep(0.2)
 
 
+# ------------------------------------------------------------------------
+# Own title bar (window frame) - system specific parts
+# ------------------------------------------------------------------------
+# XZN draws its own title bar in the theme colors. Each system needs its
+# own way to drop the standard frame while keeping the window a normal
+# app window (taskbar, Alt+Tab, keyboard):
+#   Windows - frameless Tk window, then marked as a normal app window again
+#             (otherwise it would vanish from the taskbar and Alt+Tab)
+#   Linux   - the window manager is asked to draw no frame (Motif hint);
+#             the window stays managed, so focus, taskbar and minimize work
+#   macOS   - frameless windows get no keyboard there, so the native title
+#             bar stays: made transparent, without title, in the theme
+#             color, with the usual red/yellow/green buttons
+# Ctrl+Shift+T (or right-click on the bar) switches back to the system frame.
+
+def small_button(parent, palette, icon, cmd, tip):
+    """Half-height button in the XZN button style (title rows)."""
+    p = palette
+    bg = p["RAISED"]
+    img = ImageTk.PhotoImage(draw_icon(icon, 9, p["WHITE"]))
+    b = tk.Label(parent, image=img, bg=bg, relief="raised", bd=1,
+                 width=28, height=11, cursor="hand2")
+    b._xzn_img = img
+    b.bind("<Enter>", lambda e: b.config(bg=lighten(bg, 0.15)))
+    b.bind("<Leave>", lambda e: b.config(bg=bg, relief="raised"))
+    b.bind("<ButtonPress-1>", lambda e: (b.config(relief="sunken"), "break")[1])
+    b.bind("<ButtonRelease-1>", lambda e: (b.config(relief="raised"),
+           cmd() if 0 <= e.x < b.winfo_width() and 0 <= e.y < b.winfo_height() else None))
+    Tooltip(b, tip, p)
+    return b
+
+
+def title_label(parent, palette, text):
+    """Window name, always centered in its title row."""
+    lbl = tk.Label(parent, text=text, font=FONT_UI_B, bg=parent.cget("bg"),
+                   fg=palette["WHITE"], bd=0, padx=0, pady=0)
+    lbl.place(relx=0.5, rely=0.5, anchor="center")
+    return lbl
+
+
+class OwnFrame:
+    """XZN's own title row for a tool window (Info, CD, Video, Color
+    Scheme, Equalizer): XZN icon left, the window's name centered, a
+    small close button right - the same look as the main window. The
+    system frame is switched off like there; macOS keeps its native bar
+    (title centered anyway), colored like the window.
+    """
+    GRIP = 5
+
+    def __init__(self, win, palette, title, resizable=False, grip_color=None):
+        self.win, self.p, self.title = win, palette, title
+        self.resizable = resizable
+        self.grip_color = grip_color
+        self.row = None
+        self.grips = []
+        self.frameless = False
+        self.enabled = False
+        cmd = ""
+        try:
+            cmd = win.protocol("WM_DELETE_WINDOW")
+        except Exception:
+            _log_swallowed()
+        self._close = (lambda: win.tk.call(cmd)) if cmd else win.destroy
+
+    # --- switching ------------------------------------------------------
+    def enable(self, on):
+        if on == self.enabled:
+            return
+        self.enabled = on
+        try:
+            if IS_MAC:
+                self.win.after(60, self._mac)
+                return
+            if on:
+                self._frame_off()
+            else:
+                self._frame_on()
+        except Exception as e:
+            print(f"[XZN] Own window frame ({self.title}): {e}")
+
+    def _mac(self):
+        try:
+            _mac_titlebar(self.win, self.win.cget("bg") if self.enabled else None)
+        except Exception as e:
+            print(f"[XZN] macOS title bar ({self.title}): {e}")
+
+    def _frame_off(self):
+        if self.win.grid_slaves():
+            return                      # packed title row not possible here
+        if IS_WINDOWS:
+            self.win.overrideredirect(True)
+            self.win.after(60, self._win_look)
+            ok = True
+        else:
+            ok = _x11_set_decorations(self.win, False)
+        if not ok:
+            self.enabled = False
+            return
+        self.frameless = True
+        self._build_row()
+        if not IS_WINDOWS:
+            self.win.config(highlightthickness=1, highlightbackground=self.p["ACCENT_LO"],
+                            highlightcolor=self.p["ACCENT_LO"])
+        if self.resizable:
+            self._make_grips()
+
+    def _frame_on(self):
+        if self.row is not None:
+            self.row.destroy()
+            self.row = None
+        for g in self.grips:
+            g.destroy()
+        self.grips = []
+        if not self.frameless:
+            return
+        self.frameless = False
+        if IS_WINDOWS:
+            self.win.overrideredirect(False)
+        else:
+            _x11_set_decorations(self.win, True)
+            self.win.config(highlightthickness=0)
+
+    def _win_look(self):
+        try:
+            _win_frame_look(self.win, self.p["ACCENT_LO"])
+        except Exception as e:
+            print(f"[XZN] Window border ({self.title}): {e}")
+
+    def recolor(self, palette):
+        """New color scheme: rebuild the title row in the new colors."""
+        self.p = palette
+        if IS_MAC:
+            if self.enabled:
+                self.win.after(60, self._mac)
+            return
+        if not self.frameless:
+            return
+        if self.row is not None:
+            self.row.destroy()
+        self._build_row()
+        if not IS_WINDOWS:
+            self.win.config(highlightbackground=palette["ACCENT_LO"], highlightcolor=palette["ACCENT_LO"])
+        else:
+            self._win_look()
+        for g in self.grips:
+            g.config(bg=self.grip_color or self.win.cget("bg"))
+        self._place_grips()
+
+    # --- full screen (video): the system frame comes back meanwhile ----
+    def suspend(self):
+        if self.frameless:
+            if self.row is not None:
+                self.row.pack_forget()
+            for g in self.grips:
+                g.place_forget()
+            if IS_WINDOWS:
+                self.win.overrideredirect(False)
+
+    def resume(self):
+        if self.frameless:
+            if IS_WINDOWS:
+                self.win.overrideredirect(True)
+                self.win.after(60, self._win_look)
+            first = [w for w in self.win.pack_slaves() if w is not self.row]
+            if self.row is not None:
+                self.row.pack(side="top", fill="x", **({"before": first[0]} if first else {}))
+            self._place_grips()
+
+    # --- title row ----------------------------------------------------
+    def _build_row(self):
+        p = self.p
+        first = self.win.pack_slaves()
+        row = tk.Frame(self.win, bg=p["PANEL"], height=24)
+        row.pack(side="top", fill="x", **({"before": first[0]} if first else {}))
+        row.pack_propagate(False)
+        self.row = row
+        parts = [row]
+        img = titlebar_icon(14)
+        if img is not None:
+            self._icon = ImageTk.PhotoImage(img)
+            ic = tk.Label(row, image=self._icon, bg=p["PANEL"], bd=0)
+            ic.pack(side="left", padx=(8, 0))
+            parts.append(ic)
+        parts.append(title_label(row, p, self.title))
+        small_button(row, p, "close", self._close, "Close").pack(side="right", padx=(0, 6))
+        for w in parts:
+            w.bind("<ButtonPress-1>", self._press)
+            w.bind("<B1-Motion>", self._drag)
+
+    def _press(self, event):
+        self._off = (event.x_root - self.win.winfo_x(), event.y_root - self.win.winfo_y())
+
+    def _drag(self, event):
+        off = getattr(self, "_off", None)
+        if off:
+            self.win.geometry(f"+{event.x_root - off[0]}+{event.y_root - off[1]}")
+
+    # --- resizing at the edges ------------------------------------------
+    def _make_grips(self):
+        G = self.GRIP
+        h, v = "sb_h_double_arrow", "sb_v_double_arrow"
+        se = "size_nw_se" if IS_WINDOWS else "bottom_right_corner"
+        sw = "size_ne_sw" if IS_WINDOWS else "bottom_left_corner"
+        self._spots = []
+        for cursor, sides, spot in (
+                (h, "w", dict(x=0, y=0, width=G, relheight=1)),
+                (h, "e", dict(relx=1, x=-G, y=0, width=G, relheight=1)),
+                (v, "s", dict(x=0, rely=1, y=-G, relwidth=1, height=G)),
+                (se, "se", dict(relx=1, rely=1, x=-4 * G, y=-G, width=4 * G, height=G)),
+                (se, "se", dict(relx=1, rely=1, x=-G, y=-4 * G, width=G, height=4 * G)),
+                (sw, "sw", dict(x=0, rely=1, y=-G, width=4 * G, height=G)),
+                (sw, "sw", dict(x=0, rely=1, y=-4 * G, width=G, height=4 * G))):
+            g = tk.Frame(self.win, cursor=cursor, bd=0, highlightthickness=0,
+                         bg=self.grip_color or self.win.cget("bg"))
+            g.bind("<ButtonPress-1>", lambda e, s=sides: self._grip_press(e, s))
+            g.bind("<B1-Motion>", self._grip_drag)
+            self.grips.append(g)
+            self._spots.append(spot)
+        self._place_grips()
+
+    def _place_grips(self):
+        for g, spot in zip(self.grips, getattr(self, "_spots", [])):
+            g.place(**spot)
+            g.lift()
+
+    def _grip_press(self, event, sides):
+        w = self.win
+        self._resize = (sides, event.x_root, event.y_root,
+                        w.winfo_x(), w.winfo_y(), w.winfo_width(), w.winfo_height())
+
+    def _grip_drag(self, event):
+        sides, x0, y0, wx, wy, ww, wh = getattr(self, "_resize", (None,) * 7)
+        if sides is None:
+            return
+        try:
+            min_w, min_h = self.win.minsize()
+        except Exception:
+            min_w, min_h = 200, 150
+        dx, dy = event.x_root - x0, event.y_root - y0
+        w, h, x = ww, wh, wx
+        if "e" in sides:
+            w = max(min_w, ww + dx)
+        if "w" in sides:
+            w = max(min_w, ww - dx)
+            x = wx + (ww - w)
+        if "s" in sides:
+            h = max(min_h, wh + dy)
+        self.win.geometry(f"{w}x{h}+{x}+{wy}")
+
+
+def _alive(win):
+    try:
+        return bool(win.winfo_exists())
+    except Exception:
+        return False
+
+
+def titlebar_icon(size):
+    """The XZN icon for the own title bar: the matching size from the
+    .ico (drawn for small sizes, so it stays crisp), else the PNG."""
+    for name in (ICON_FILENAME, LINUX_ICON_FILENAME, LOGO_FILENAME):
+        path = resource_path(name)
+        if not os.path.isfile(path):
+            continue
+        try:
+            im = Image.open(path)
+            if name.endswith(".ico"):
+                sizes = sorted(im.info.get("sizes") or [], key=lambda s: s[0])
+                best = next((s for s in sizes if s[0] >= size), None)
+                if best:
+                    im = im.ico.getimage(best)
+            return im.convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
+        except Exception as e:
+            print(f"[XZN] Title bar icon {name}: {e}")
+    return None
+
+
+def _win_hwnd(root):
+    import ctypes
+    root.update_idletasks()
+    return ctypes.windll.user32.GetParent(root.winfo_id())
+
+
+def _win_make_app_window(root):
+    """Frameless windows are tool windows on Windows: no taskbar button,
+    no Alt+Tab. Turn it back into a normal app window."""
+    import ctypes
+    user32 = ctypes.windll.user32
+    GWL_EXSTYLE, WS_EX_TOOLWINDOW, WS_EX_APPWINDOW = -20, 0x00000080, 0x00040000
+    hwnd = _win_hwnd(root)
+    get = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+    put = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+    get.restype = put.restype = ctypes.c_ssize_t
+    get.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    put.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+    style = get(hwnd, GWL_EXSTYLE)
+    put(hwnd, GWL_EXSTYLE, (style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW)
+    # the taskbar only notices the change when the window is shown again
+    user32.ShowWindow(hwnd, 0)       # SW_HIDE
+    user32.ShowWindow(hwnd, 5)       # SW_SHOW
+
+
+def _win_frame_look(root, border_color):
+    """Windows 11: rounded corners and a thin border in the theme color,
+    like other windows have (older Windows ignores this)."""
+    import ctypes
+    hwnd = ctypes.c_void_p(_win_hwnd(root))
+    dwm = ctypes.windll.dwmapi
+    pref = ctypes.c_int(2)                                   # DWMWCP_ROUND
+    dwm.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), ctypes.sizeof(pref))
+    r, g, b = hex_to_rgb(border_color)
+    ref = ctypes.c_uint(r | (g << 8) | (b << 16))            # COLORREF
+    dwm.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(ref), ctypes.sizeof(ref))
+
+
+def _win_minimize(root):
+    import ctypes
+    ctypes.windll.user32.ShowWindow(_win_hwnd(root), 6)    # SW_MINIMIZE
+
+
+def _x11_set_decorations(root, on):
+    """Ask the window manager to draw (on=True) or hide its frame.
+    Returns False if that is not possible here."""
+    import ctypes
+    import ctypes.util
+    lib = ctypes.util.find_library("X11")
+    if not lib:
+        return False
+    x = ctypes.CDLL(lib)
+    x.XOpenDisplay.restype = ctypes.c_void_p
+    x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x.XInternAtom.restype = ctypes.c_ulong
+    x.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+    x.XChangeProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
+                                  ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+    x.XFlush.argtypes = x.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    root.update_idletasks()
+    win = int(root.wm_frame(), 16)
+    dpy = x.XOpenDisplay(None)
+    if not dpy or not win:
+        return False
+    try:
+        atom = x.XInternAtom(dpy, b"_MOTIF_WM_HINTS", 0)
+        # flags = MWM_HINTS_DECORATIONS; decorations = 1 (all) or 0 (none)
+        hints = (ctypes.c_ulong * 5)(2, 0, 1 if on else 0, 0, 0)
+        x.XChangeProperty(dpy, win, atom, atom, 32, 0, hints, 5)
+        x.XFlush(dpy)
+    finally:
+        x.XCloseDisplay(dpy)
+    return True
+
+
+def _mac_titlebar(root, color):
+    """macOS: native title bar transparent and in the theme color, title
+    centered as usual, in light or dark text to match (color=None: back
+    to normal). Returns False on failure."""
+    import ctypes
+    import ctypes.util
+    objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
+    ctypes.cdll.LoadLibrary(ctypes.util.find_library("AppKit"))
+    objc.objc_getClass.restype = objc.sel_registerName.restype = ctypes.c_void_p
+    objc.objc_getClass.argtypes = objc.sel_registerName.argtypes = [ctypes.c_char_p]
+    send = objc.objc_msgSend
+
+    def msg(obj, sel, *args, restype=ctypes.c_void_p, argtypes=()):
+        send.restype = restype
+        send.argtypes = [ctypes.c_void_p, ctypes.c_void_p] + list(argtypes)
+        return send(obj, objc.sel_registerName(sel), *args)
+
+    def text(ns):
+        p = msg(ns, b"UTF8String", restype=ctypes.c_char_p) if ns else None
+        return p.decode("utf-8", "replace") if p else ""
+
+    root.update_idletasks()
+    app = msg(objc.objc_getClass(b"NSApplication"), b"sharedApplication")
+    windows = msg(app, b"windows")
+    title = root.title()
+    target = None
+    for i in range(msg(windows, b"count", restype=ctypes.c_ulong)):
+        w = msg(windows, b"objectAtIndex:", i, argtypes=[ctypes.c_ulong])
+        if text(msg(w, b"title")) == title:
+            target = w
+            break
+    if not target:
+        return False
+    on = color is not None
+    msg(target, b"setTitlebarAppearsTransparent:", on, restype=None, argtypes=[ctypes.c_bool])
+    appearance = None
+    if on:
+        name = b"NSAppearanceNameDarkAqua" if luminance(color) < 0.5 else b"NSAppearanceNameAqua"
+        ns_name = msg(objc.objc_getClass(b"NSString"), b"stringWithUTF8String:", name,
+                      argtypes=[ctypes.c_char_p])
+        appearance = msg(objc.objc_getClass(b"NSAppearance"), b"appearanceNamed:", ns_name,
+                         argtypes=[ctypes.c_void_p])
+    msg(target, b"setAppearance:", appearance, restype=None, argtypes=[ctypes.c_void_p])
+    if on:
+        r, g, b = (v / 255.0 for v in hex_to_rgb(color))
+        ns_color = msg(objc.objc_getClass(b"NSColor"), b"colorWithSRGBRed:green:blue:alpha:",
+                       r, g, b, 1.0, argtypes=[ctypes.c_double] * 4)
+        msg(target, b"setBackgroundColor:", ns_color, restype=None, argtypes=[ctypes.c_void_p])
+    return True
+
+
 class App:
     def __init__(self):
         set_taskbar_app_id()
@@ -6362,6 +6780,11 @@ class App:
         # Volume and balance as they were when XZN was closed
         self._start_volume = int(settings.get("volume", 85))
         self._start_balance = int(settings.get("balance", 50))
+        # XZN's own title bar instead of the system one (see _apply_frame)
+        self._custom_frame = bool(settings.get("custom_frame", True))
+        self._frameless = False
+        self._ui_tbar = None
+        self._grips = {}
         self._level_save_job = None
         self._pl_open_height = None      # window height before hiding the playlist
         self._saved_resume = settings.get("resume")
@@ -6459,6 +6882,7 @@ class App:
         self._build_ui()
         self._fit_full_window()
         self._video_win = VideoWindow(self.root, self)
+        self._video_win.frame = self._own_frame(self._video_win.win, "VIDEO", True, "#0a0812")
         self._video_win.apply_palette(self.palette)
         self._setup_dnd()
 
@@ -6548,10 +6972,22 @@ class App:
         self.root.after(80, self._initial_bg)
         self.root.after(500, self._start_media_keys)
 
+        for k in ("<Control-Shift-T>", "<Control-Shift-t>", "<Command-Shift-T>", "<Command-Shift-t>"):
+            try:
+                self.root.bind(k, lambda e: (self.toggle_custom_frame(), "break")[1])
+            except tk.TclError:
+                pass                  # no Command key outside macOS
+        self.root.bind("<Alt-F4>", lambda e: self.on_close())
+
         # Everything is in place: show the finished window.
         try:
+            self._apply_frame(starting=True)
             self.root.update_idletasks()
             self.root.deiconify()
+            if self._frameless and IS_WINDOWS:
+                self.root.after(30, self._win_app_window)
+            if IS_MAC and self._custom_frame:
+                self.root.after(30, self._apply_frame)
         except Exception:
             _log_swallowed()
 
@@ -6762,6 +7198,7 @@ class App:
             "playlist_hidden": bool(getattr(self, "_pl_hidden", False)),
             "volume": int(round(float(self.vol_scale.get()))) if hasattr(self, "vol_scale")
                       else getattr(self, "_start_volume", 85),
+            "custom_frame": bool(getattr(self, "_custom_frame", True)),
             "balance": int(round(float(self.bal_scale.get()))) if hasattr(self, "bal_scale")
                        else getattr(self, "_start_balance", 50),
             "resume": self._resume_state(),
@@ -7022,6 +7459,10 @@ class App:
         self._hero_size = (0, 0)
         self.root.after(40, self._render_bg)
         self.root.after(80, self._apply_alpha_to_windows)
+        self._apply_frame()
+        for frame in getattr(self, "_own_frames", []):
+            if _alive(frame.win):
+                frame.recolor(self.palette)
 
     def _icon(self, name, active=False):
         """Theme-colored PhotoImage for a button icon (cached)."""
@@ -7137,10 +7578,22 @@ class App:
         self._main_frame = tk.Frame(self.root, bg=p["BG"])
         self._main_frame.pack(fill="both", expand=True)
 
-        hdr = tk.Frame(self._main_frame, bg=p["PANEL"], height=44)
-        hdr.pack(fill="x", padx=8, pady=(8, 4))
+        # Top panel: with XZN's own title bar it holds a slim title row
+        # (icon, minimize, close) right above the INFO / BG row.
+        top = tk.Frame(self._main_frame, bg=p["PANEL"])
+        top.pack(fill="x", padx=8, pady=(8, 4))
+        self._ui_top = top
+        self._ui_tbar = None
+        if self._custom_frame and not IS_MAC:
+            self._build_titlebar(top, p)
+
+        hdr = tk.Frame(top, bg=p["PANEL"], height=44 if self._ui_tbar is None else 38)
+        hdr.pack(fill="x")
         hdr.pack_propagate(False)
         self._ui_hdr = hdr
+        if self._ui_tbar is not None:
+            hdr.bind("<ButtonPress-1>", self._tbar_press)
+            hdr.bind("<B1-Motion>", self._tbar_drag)
 
         self._mkbtn(hdr, "INFO", self.show_info, w=6,
                     tip="About XZN").pack(side="left", padx=(10, 0))
@@ -7406,14 +7859,16 @@ class App:
         controls and can only be resized sideways."""
         try:
             self.root.update_idletasks()
-            min_w = self._main_frame.winfo_reqwidth()
+            e = self._edge()
+            min_w = self._main_frame.winfo_reqwidth() + 2 * e
             if width:
                 min_w = min(min_w, width)       # never push the window wider
-            req_h = self._main_frame.winfo_reqheight()
+            req_h = self._main_frame.winfo_reqheight() + e
             min_h = req_h if self._pl_hidden else max(700, req_h)
             self._full_minsize = (min_w, min_h)
             self.root.minsize(min_w, min_h)
             self.root.resizable(True, not self._pl_hidden)
+            self._place_grips()
             w = width or min_w
             h = min_h if self._pl_hidden else max(min_h, height or 0)
             self.root.geometry(f"{w}x{h}")
@@ -7455,6 +7910,216 @@ class App:
         self._fit_full_window(width=width, height=self._pl_open_height)
         self._persist_settings()
 
+    # --- Own title bar ---------------------------------------------------
+    def _build_titlebar(self, top, p):
+        """Slim title row: XZN icon left, small minimize / close buttons
+        right. Drag it (or the free space next to INFO / BG) to move the
+        window; right-click it for the system title bar."""
+        bar = tk.Frame(top, bg=p["PANEL"])
+        bar.pack(fill="x", pady=(5, 0))
+        self._ui_tbar = bar
+        parts = [bar, top]
+        img = titlebar_icon(16)
+        if img is not None:
+            self._tbar_icon = ImageTk.PhotoImage(img)
+            ic = tk.Label(bar, image=self._tbar_icon, bg=p["PANEL"], bd=0)
+            ic.pack(side="left", padx=(10, 0))
+            parts.append(ic)
+        small_button(bar, p, "close", self.on_close, "Close").pack(side="right", padx=(0, 6))
+        small_button(bar, p, "minimize", self.minimize_window, "Minimize").pack(side="right", padx=(0, 4))
+        parts.append(title_label(bar, p, "XZN"))
+        for w in parts:
+            w.bind("<ButtonPress-1>", self._tbar_press)
+            w.bind("<B1-Motion>", self._tbar_drag)
+            w.bind("<Button-3>", self._tbar_menu)
+
+    def _tbar_press(self, event):
+        self._drag_off = (event.x_root - self.root.winfo_x(), event.y_root - self.root.winfo_y())
+
+    def _tbar_drag(self, event):
+        off = getattr(self, "_drag_off", None)
+        if off:
+            self.root.geometry(f"+{event.x_root - off[0]}+{event.y_root - off[1]}")
+
+    def _tbar_menu(self, event):
+        p = self.palette
+        m = tk.Menu(self.root, tearoff=0, bg=p["PANEL"], fg=p["WHITE"],
+                    activebackground=p["RAISED"], activeforeground=p["WHITE"])
+        m.add_command(label="Minimize", command=self.minimize_window)
+        m.add_command(label="Use system title bar    Ctrl+Shift+T", command=self.toggle_custom_frame)
+        m.add_separator()
+        m.add_command(label="Close", command=self.on_close)
+        try:
+            m.tk_popup(event.x_root, event.y_root)
+        finally:
+            m.grab_release()
+
+    def minimize_window(self):
+        try:
+            if self._frameless and IS_WINDOWS:
+                _win_minimize(self.root)
+            else:
+                self.root.iconify()
+        except Exception:
+            _log_swallowed()
+
+    def _win_app_window(self):
+        try:
+            _win_make_app_window(self.root)
+        except Exception as e:
+            print(f"[XZN] Taskbar fix for the own title bar failed: {e}")
+        self._win_frame_look()
+
+    def _win_frame_look(self):
+        try:
+            _win_frame_look(self.root, self.palette["ACCENT_LO"])
+        except Exception as e:
+            print(f"[XZN] Window border: {e}")
+
+    def _edge(self):
+        """Width of the resize margin around a frameless window."""
+        return self.GRIP if self._frameless else 0
+
+    def toggle_custom_frame(self):
+        """Ctrl+Shift+T: XZN title bar <-> system title bar."""
+        self._custom_frame = not self._custom_frame
+        self._persist_settings()
+        for frame in getattr(self, "_own_frames", []):
+            if _alive(frame.win):
+                frame.enable(self._custom_frame)
+        self._rebuild_ui()          # adds / removes the bar, calls _apply_frame
+
+    def _apply_frame(self, starting=False):
+        """Switch the system frame off (own bar) or on, as the setting says."""
+        p = self.palette
+        on = self._custom_frame
+        if IS_MAC:
+            try:
+                _mac_titlebar(self.root, p["BG"] if on else None)
+            except Exception as e:
+                print(f"[XZN] macOS title bar: {e}")
+            return
+        frameless = False
+        if IS_WINDOWS:
+            was = bool(self.root.overrideredirect())
+            if on != was:
+                self.root.overrideredirect(on)
+                if on and not starting:
+                    self.root.after(30, self._win_app_window)
+            frameless = on
+        else:
+            try:
+                frameless = _x11_set_decorations(self.root, not on) and on
+            except Exception as e:
+                print(f"[XZN] Window frame: {e}")
+            if on and not frameless and self._ui_tbar is not None:
+                # not possible here: keep the system frame, drop our bar
+                self._custom_frame = False
+                self._rebuild_ui()
+                return
+        changed = frameless != self._frameless
+        self._frameless = frameless
+        try:
+            # a thin border in the theme color: drawn by Windows itself
+            # (fits the rounded corners), by Tk elsewhere
+            border = 1 if frameless and not IS_WINDOWS else 0
+            self.root.config(bg=p["BG"], highlightthickness=border,
+                             highlightbackground=p["ACCENT_LO"], highlightcolor=p["ACCENT_LO"])
+            # a narrow margin all around for the resize grips, so they
+            # never cover buttons or the status line
+            e = self._edge()
+            self._main_frame.pack_configure(padx=e, pady=(0, e))
+        except Exception:
+            _log_swallowed()
+        if frameless and IS_WINDOWS and not starting:
+            self.root.after(60, self._win_frame_look)
+        if starting or changed:
+            self._fit_full_window(width=None if starting else (self.root.winfo_width() or None))
+        if frameless and starting:
+            self._center_window()
+        self._place_grips()
+
+    def _center_window(self):
+        """A frameless window gets no position from the system: center it."""
+        try:
+            self.root.update_idletasks()
+            w = self.root.winfo_reqwidth()
+            m = re.match(r"(\d+)x(\d+)", self.root.geometry())
+            if m and int(m.group(1)) > 50:
+                w, h = int(m.group(1)), int(m.group(2))
+            else:
+                h = self.root.winfo_reqheight()
+            x = max(0, (self.root.winfo_screenwidth() - w) // 2)
+            y = max(0, (self.root.winfo_screenheight() - h) // 3)
+            self.root.geometry(f"+{x}+{y}")
+        except Exception:
+            _log_swallowed()
+
+    # Resizing at the window edges (the system frame normally does it).
+    # The grips sit in a margin of their own around the content.
+    GRIP = 5
+
+    def _place_grips(self):
+        G = self.GRIP
+        if not self._grips:
+            if not self._frameless:
+                return
+            h, v = "sb_h_double_arrow", "sb_v_double_arrow"
+            se = "size_nw_se" if IS_WINDOWS else "bottom_right_corner"
+            sw = "size_ne_sw" if IS_WINDOWS else "bottom_left_corner"
+            # name: (cursor, resize sides, place())
+            spec = {
+                "w":   (h, "w", dict(x=0, y=0, width=G, relheight=1)),
+                "e":   (h, "e", dict(relx=1, x=-G, y=0, width=G, relheight=1)),
+                "s":   (v, "s", dict(x=0, rely=1, y=-G, relwidth=1, height=G)),
+                "se1": (se, "se", dict(relx=1, rely=1, x=-4 * G, y=-G, width=4 * G, height=G)),
+                "se2": (se, "se", dict(relx=1, rely=1, x=-G, y=-4 * G, width=G, height=4 * G)),
+                "sw1": (sw, "sw", dict(x=0, rely=1, y=-G, width=4 * G, height=G)),
+                "sw2": (sw, "sw", dict(x=0, rely=1, y=-4 * G, width=G, height=4 * G)),
+            }
+            for name, (cursor, sides, spot) in spec.items():
+                g = tk.Frame(self.root, cursor=cursor, bd=0, highlightthickness=0)
+                g.bind("<ButtonPress-1>", lambda e, s=sides: self._grip_press(e, s))
+                g.bind("<B1-Motion>", self._grip_drag)
+                self._grips[name] = (g, sides, spot)
+        tall = self._can_resize_height()
+        for name, (g, sides, spot) in self._grips.items():
+            if not self._frameless or ("s" in sides and not tall):
+                g.place_forget()
+                continue
+            g.config(bg=self.palette["BG"])
+            g.place(**spot)
+            g.lift()
+
+    def _can_resize_height(self):
+        """Mini player and hidden playlist: the height is fixed."""
+        return not (self._mini or self._pl_hidden)
+
+    def _grip_press(self, event, side):
+        r = self.root
+        self._resize = (side, event.x_root, event.y_root,
+                        r.winfo_x(), r.winfo_y(), r.winfo_width(), r.winfo_height())
+
+    def _grip_drag(self, event):
+        side, x0, y0, wx, wy, ww, wh = getattr(self, "_resize", (None,) * 7)
+        if side is None:
+            return
+        try:
+            min_w, min_h = self.root.minsize()
+        except Exception:
+            min_w, min_h = 200, 200
+        tall = self._can_resize_height()
+        dx, dy = event.x_root - x0, event.y_root - y0
+        w, h, x = ww, wh, wx
+        if "e" in side:
+            w = max(min_w, ww + dx)
+        if "w" in side:
+            w = max(min_w, ww - dx)
+            x = wx + (ww - w)
+        if "s" in side and tall:
+            h = max(min_h, wh + dy)
+        self.root.geometry(f"{w}x{h}+{x}+{wy}")
+
     def toggle_mini(self):
         self._set_mini(not self._mini)
 
@@ -7464,6 +8129,14 @@ class App:
         bar. Clicking the small XZN wordmark brings the full player back.
         """
         keep = {self._ui_mrow, self._ui_trow, self._ui_brow, self.seek}
+        if self._ui_tbar is not None:
+            keep.add(self._ui_top)          # title row stays, INFO / BG row goes
+            if on:
+                self._ui_hdr.pack_forget()
+                self._ui_tbar.pack_configure(pady=(5, 5))
+            else:
+                self._ui_tbar.pack_configure(pady=(5, 0))
+                self._ui_hdr.pack(fill="x")
         if on:
             if resize and not self._mini:
                 self._full_geometry = self.root.geometry()
@@ -7476,12 +8149,13 @@ class App:
             self._mini = True
             # Smallest size that still shows every control in full.
             self.root.update_idletasks()
-            w = self._main_frame.winfo_reqwidth()
-            h = self._main_frame.winfo_reqheight()
+            w = self._main_frame.winfo_reqwidth() + 2 * self._edge()
+            h = self._main_frame.winfo_reqheight() + self._edge()
             self.root.minsize(w, h)
             if resize:
                 self.root.geometry(f"{w}x{h}")
             self.root.resizable(True, False)
+            self._place_grips()
         else:
             self.mini_logo.pack_forget()
             self._mini_vol_box.pack_forget()
@@ -7492,6 +8166,7 @@ class App:
             self._mini = False
             self.root.resizable(True, not self._pl_hidden)
             self.root.minsize(*self._full_minsize)
+            self._place_grips()
             if resize and self._full_geometry:
                 self.root.geometry(self._full_geometry)
             self._hero_size = (0, 0)
@@ -8240,6 +8915,22 @@ class App:
         self._apply_alpha_to_windows()
         self._persist_settings()
 
+    def _framed(self, win, title):
+        self._own_frame(win, title)
+        return win
+
+    def _own_frame(self, win, title, resizable=False, grip_color=None):
+        """Give a tool window XZN's own title row (when switched on)."""
+        try:
+            frame = OwnFrame(win, self.palette, title, resizable, grip_color)
+            frame.enable(self._custom_frame)
+            self._own_frames = [f for f in getattr(self, "_own_frames", [])
+                                if f.win is not win and _alive(f.win)] + [frame]
+            return frame
+        except Exception as e:
+            print(f"[XZN] Own window frame ({title}): {e}")
+            return None
+
     def _toggle_window(self, attr, opener):
         """Open a tool window, or close it when it is already open
         (same behaviour as the VIDEO button). Prevents duplicates."""
@@ -8260,7 +8951,7 @@ class App:
         self._apply_alpha_to_windows()
 
     def show_info(self):
-        self._toggle_window("_info_win", lambda: InfoWindow(self.root, self.palette, self).win)
+        self._toggle_window("_info_win", lambda: self._framed(InfoWindow(self.root, self.palette, self).win, "INFO"))
 
     def _close_shortcuts(self, event=None):
         if self._help_win is not None and self._help_win.is_alive():
@@ -8280,7 +8971,7 @@ class App:
         return "break"
 
     def show_theme(self):
-        self._toggle_window("_theme_win", lambda: ThemeWindow(self.root, self).win)
+        self._toggle_window("_theme_win", lambda: self._framed(ThemeWindow(self.root, self).win, "COLOR SCHEME"))
 
     def show_cd(self):
         """CD button: open the CD window, or close it if it is open."""
@@ -8296,6 +8987,7 @@ class App:
         except Exception:
             _log_swallowed()
         self._cd_win = CdWindow(self.root, self)
+        self._own_frame(self._cd_win.win, "CD", resizable=True)
         self._apply_alpha_to_windows()
 
     def play_cd_tracks(self, items):
@@ -8358,6 +9050,7 @@ class App:
         except Exception:
             _log_swallowed()
         self._eq_win = EqualizerWindow(self.root, self)
+        self._own_frame(self._eq_win.win, "EQUALIZER")
         self._apply_alpha_to_windows()
 
     # --- Playlist --------------------------------------------------------
@@ -8793,6 +9486,7 @@ class App:
         try:
             if self._video_win is None or not self._video_win.is_alive():
                 self._video_win = VideoWindow(self.root, self)
+                self._video_win.frame = self._own_frame(self._video_win.win, "VIDEO", True, "#0a0812")
                 self._video_win.apply_palette(self.palette)
             if self._video_win.win.state() == "normal":
                 self._video_user_hidden = True
@@ -8817,6 +9511,7 @@ class App:
         try:
             if self._video_win is None or not self._video_win.is_alive():
                 self._video_win = VideoWindow(self.root, self)
+                self._video_win.frame = self._own_frame(self._video_win.win, "VIDEO", True, "#0a0812")
                 self._video_win.apply_palette(self.palette)
             self._video_user_hidden = False
             self._video_win.show()
@@ -9010,6 +9705,7 @@ class App:
         if v is not None and self._video_win is not None:
             if not self._video_win.is_alive():
                 self._video_win = VideoWindow(self.root, self)
+                self._video_win.frame = self._own_frame(self._video_win.win, "VIDEO", True, "#0a0812")
                 self._video_win.apply_palette(self.palette)
             try:
                 minimized = self._video_win.win.state() == "iconic"

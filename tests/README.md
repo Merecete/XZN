@@ -29,6 +29,7 @@ your real XZN settings.
 | `test_formats.py` | Playable formats, PLS / XSPF import, CD rip formats, tags for every format (uses mutagen and, if installed, ffmpeg) |
 | `test_open_files.py` | Opening files from the file manager plays them, only one XZN runs, hiding the playlist keeps the width |
 | `test_playlist_drag.py` | Reordering the playlist by dragging rows with the mouse |
+| `test_titlebar.py` | XZN's own title bar (main and tool windows): per system, moving, resizing at the edges, minimize, switching back |
 | `test_build_spec.py` | `installer/xzn.spec` bundles all files, scipy and the right version |
 
 What these tests can't cover: real audio output, the look of the

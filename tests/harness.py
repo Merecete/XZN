@@ -96,3 +96,5 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 spec = importlib.util.spec_from_file_location("xzn", os.path.join(REPO, "xzn.py"))
 xzn = importlib.util.module_from_spec(spec); spec.loader.exec_module(xzn)
 xzn.SETTINGS_PATH = T("xzn_settings.json")
+# the fake Tk has no real X11 window: pretend the window manager took the hint
+xzn._x11_set_decorations = lambda root, on: True
