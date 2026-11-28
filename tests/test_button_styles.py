@@ -57,5 +57,69 @@ with mock.patch.object(app, "set_button_style") as sbs:
 src = open(xzn.__file__, encoding="utf-8").read()
 check('tk.Label(right, text="Custom Color"' in src and 'tk.Label(right, text="Button Style"' in src,
       "Custom Color and Button Style sit in the right column")
+# open tool windows switch at once (no closing, nothing lost)
+class FakeBtn:
+    def __init__(self, children=()):
+        self.cfg, self.binds, self.kids, self.master = {}, {}, list(children), mock.MagicMock()
+        self.master.cget.return_value = p["PANEL"]
+    def config(self, **kw): self.cfg.update(kw)
+    def bind(self, seq, fn, add=None): self.binds.setdefault(seq, []).append(fn)
+    def winfo_children(self): return self.kids
+    def winfo_class(self): return "Label"
+xzn.BUTTON_STYLE = "Classic"
+b1, b2 = FakeBtn(), FakeBtn()
+xzn.register_button(b1, p)
+xzn.register_button(b2, p, bg="#ff0000")
+xzn.style_button(b2, p, active=True)
+window = FakeBtn([FakeBtn([b1]), b2])
+if True:
+    xzn.BUTTON_STYLE = "Outline"
+    xzn.restyle_buttons(window, p)
+check(b1.cfg["bg"] == p["PANEL"] and b1.cfg["highlightbackground"] == p["ACCENT_LO"] and b1.cfg["relief"] == "flat",
+      "button inside an open window gets the new style")
+check(b2.cfg["bg"] == "#ff0000" and b2.cfg["highlightbackground"] == p["ACCENT"],
+      "explicit colors and switched-on state are kept")
+for fn in b1.binds["<Enter>"]: fn(None)
+check(b1.cfg["bg"] == xzn.lighten(p["PANEL"], 0.15) and b1.cfg["highlightbackground"] == p["ACCENT"],
+      "hover uses the new colors (Outline line lights up)")
+for fn in b1.binds["<Leave>"]: fn(None)
+check(b1.cfg["bg"] == p["PANEL"], "and goes back to the new color")
+if True:
+    xzn.BUTTON_STYLE = "Flat"
+    xzn.restyle_buttons(window, p)
+for fn in b1.binds["<Enter>"]: fn(None)
+check(b1.cfg["highlightbackground"] == p["PANEL"], "no Outline glow left over after switching to Flat")
+with mock.patch.object(app, "_rebuild_ui"), mock.patch.object(xzn, "restyle_buttons") as rs:
+    top = mock.MagicMock(); top.winfo_class.return_value = "Toplevel"
+    app.root.winfo_children.return_value = [top, object()]
+    app.set_button_style("Outline")
+    check(rs.call_args.args[0] is top, "choosing a style restyles every open window")
+# a new color scheme reaches open windows too (they stay open)
+class FakeW:
+    def __init__(self, kids=(), **opts): self.o, self.kids = dict(opts), list(kids)
+    def cget(self, k):
+        if k not in self.o: raise Exception("no such option")
+        return self.o[k]
+    def config(self, **kw): self.o.update(kw)
+    def winfo_children(self): return self.kids
+    def winfo_class(self): return "Frame"
+old, new = xzn.build_palette("#b48cff"), xzn.build_palette("#6fe6a0")
+lbl = FakeW(bg=old["PANEL"], fg=old["ACCENT"])
+other = FakeW(bg="#123456")
+cdwin = FakeW([lbl, other], bg=old["PANEL"])
+xzn.recolor_tree(cdwin, old, new)
+check(cdwin.o["bg"] == new["PANEL"] and lbl.o["bg"] == new["PANEL"] and lbl.o["fg"] == new["ACCENT"],
+      "open window takes on the new color scheme")
+check(other.o["bg"] == "#123456", "colors that are not part of the scheme stay")
+class FakeObj: pass
+cd = FakeObj(); cd.palette = old; cd.win = object()
+app._cd_win = cd
+with mock.patch.object(app, "_rebuild_ui"), mock.patch.object(xzn, "recolor_tree") as rt:
+    top = mock.MagicMock(); top.winfo_class.return_value = "Toplevel"
+    app.root.winfo_children.return_value = [top]
+    app.apply_accent("#6fe6a0", persist=False, rebuild=True)
+    check(rt.call_args.args[0] is top and rt.call_args.args[2] is app.palette and cd.palette is app.palette,
+          "changing the accent color recolors open tool windows (CD window included)")
+app._cd_win = None
 xzn.BUTTON_STYLE = "Classic"
 print("ALL PASS" if ok else "SOME FAILED")

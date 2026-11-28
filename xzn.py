@@ -955,11 +955,104 @@ def button_bg(palette, bg=None, style=None):
     return bg or palette["RAISED"]
 
 
+def register_button(w, palette, bg=None):
+    """Remember how a button was made, so a new style can be applied to
+    it later (restyle_buttons). Hover reads the current colors."""
+    w._xzn_btn = True
+    w._xzn_explicit_bg = bg
+    w._xzn_bg = button_bg(palette, bg)
+    w.bind("<Enter>", lambda e: w.config(bg=lighten(w._xzn_bg, 0.15)), add="+")
+    w.bind("<Leave>", lambda e: w.config(bg=w._xzn_bg), add="+")
+    style_button(w, palette)
+
+
+def _wclass(w):
+    """Tk class of a widget ("Button", "Canvas", "Toplevel", ...)."""
+    try:
+        return str(w.winfo_class())
+    except Exception:
+        return ""
+
+
+_COLOR_OPTIONS = ("bg", "fg", "activebackground", "activeforeground", "highlightbackground",
+                  "highlightcolor", "selectbackground", "selectforeground", "insertbackground",
+                  "troughcolor", "disabledforeground", "selectcolor", "readonlybackground")
+
+
+def recolor_tree(top, old, new):
+    """New color scheme for a window that stays open: every color of the
+    old palette is replaced by the same color of the new one - widgets,
+    canvas drawings and the drop-down lists (FlatOptionMenu)."""
+    swap = {}
+    for key, value in old.items():
+        if isinstance(value, str) and value.startswith("#") and isinstance(new.get(key), str):
+            swap.setdefault(value.lower(), new[key])
+    stack = [top]
+    while stack:
+        w = stack.pop()
+        try:
+            stack.extend(w.winfo_children())
+        except Exception:
+            continue
+        for opt in _COLOR_OPTIONS:
+            try:
+                v = str(w.cget(opt)).lower()
+            except Exception:
+                continue
+            if v in swap:
+                try:
+                    w.config(**{opt: swap[v]})
+                except Exception:
+                    pass
+        if _wclass(w) == "Canvas":
+            try:
+                for item in w.find_all():
+                    for opt in ("fill", "outline"):
+                        try:
+                            v = str(w.itemcget(item, opt)).lower()
+                        except Exception:
+                            continue
+                        if v in swap:
+                            w.itemconfig(item, **{opt: swap[v]})
+            except Exception:
+                _log_swallowed()
+        menu = getattr(w, "_xzn_menu", None)
+        if menu is not None:
+            menu.palette = new
+        if getattr(w, "_xzn_palette", None) is not None:
+            w._xzn_palette = new
+    restyle_buttons(top, new)
+
+
+def restyle_buttons(top, palette):
+    """Apply the current button style to every registered button in a
+    window and everything inside it (open tool windows included)."""
+    stack = [top]
+    while stack:
+        w = stack.pop()
+        try:
+            stack.extend(w.winfo_children())
+        except Exception:
+            continue
+        if not getattr(w, "_xzn_btn", False):
+            continue
+        try:
+            w._xzn_bg = button_bg(palette, w._xzn_explicit_bg)
+            kw = {"bg": w._xzn_bg}
+            if _wclass(w) == "Button":
+                kw["activebackground"] = lighten(w._xzn_bg, 0.15)
+            w.config(**kw)
+            style_button(w, palette, active=getattr(w, "_xzn_active", False))
+        except Exception:
+            _log_swallowed()
+
+
 def style_button(w, palette, active=False, style=None):
     """Give a button the edge of the current style. active = switched on
     (REP, EQ on, shuffle ...): sunken (Classic) or an accent line."""
     style = style or BUTTON_STYLE
     w._xzn_active = active
+    w._xzn_palette = palette
     if style == "Classic":
         w.config(relief="sunken" if active else "raised", bd=1, highlightthickness=0)
         return
@@ -975,11 +1068,15 @@ def style_button(w, palette, active=False, style=None):
              highlightbackground=ring, highlightcolor=ring)
     if style == "Outline" and not getattr(w, "_xzn_glow", False):
         w._xzn_glow = True               # the line lights up under the mouse
-        w.bind("<Enter>", lambda e: w.config(highlightbackground=palette["ACCENT"],
-                                             highlightcolor=palette["ACCENT"]), add="+")
-        w.bind("<Leave>", lambda e: w.config(
-            highlightbackground=palette["ACCENT"] if w._xzn_active else palette["ACCENT_LO"],
-            highlightcolor=palette["ACCENT"] if w._xzn_active else palette["ACCENT_LO"]), add="+")
+
+        def glow(on):
+            if BUTTON_STYLE != "Outline" or getattr(w, "_xzn_own_style", None):
+                return
+            pal = getattr(w, "_xzn_palette", palette)
+            c = pal["ACCENT"] if (on or w._xzn_active) else pal["ACCENT_LO"]
+            w.config(highlightbackground=c, highlightcolor=c)
+        w.bind("<Enter>", lambda e: glow(True), add="+")
+        w.bind("<Leave>", lambda e: glow(False), add="+")
 
 
 def make_flat_button(parent, text, cmd, palette, width=None,
@@ -996,9 +1093,7 @@ def make_flat_button(parent, text, cmd, palette, width=None,
                        font=font_use, padx=padx, pady=pady,
                        relief="raised", bd=1, cursor="hand2")
         lbl.bind("<Button-1>", lambda e: cmd())
-        lbl.bind("<Enter>", lambda e: lbl.config(bg=lighten(bg_color, 0.15)))
-        lbl.bind("<Leave>", lambda e: lbl.config(bg=bg_color))
-        style_button(lbl, palette)
+        register_button(lbl, palette, bg)
         return lbl
     else:
         kw = dict(text=text, command=cmd, bg=bg_color, fg=fg_color,
@@ -1009,7 +1104,7 @@ def make_flat_button(parent, text, cmd, palette, width=None,
         if width is not None:
             kw["width"] = width
         b = tk.Button(parent, **kw)
-        style_button(b, palette)
+        register_button(b, palette, bg)
         return b
 
 
@@ -3559,6 +3654,7 @@ class ThemeWindow:
                          fg=p["ACCENT"] if current else p["WHITE"],
                          padx=8, pady=3, cursor="hand2")
             style_button(b, p, active=current, style=name)
+            b._xzn_own_style = name            # always shown in its own look
             b.pack(side="left", padx=(0, 6))
             b.bind("<Button-1>", lambda e, n=name: self._pick_style(n))
             b.bind("<Enter>", lambda e, w=b, c=bg: w.config(bg=lighten(c, 0.15)), add="+")
@@ -3846,10 +3942,9 @@ class FlatOptionMenu:
             relief="raised", bd=1, cursor="hand2",
             width=width, anchor="w",
         )
-        style_button(self.btn, palette)
         self.btn.bind("<Button-1>", self._open)
-        self.btn.bind("<Enter>", lambda e: self.btn.config(bg=lighten(bg_color, 0.15)))
-        self.btn.bind("<Leave>", lambda e: self.btn.config(bg=bg_color))
+        register_button(self.btn, palette)
+        self.btn._xzn_menu = self
         if wheel:
             self.btn.bind("<MouseWheel>", lambda e: self.step(1 if e.delta < 0 else -1))
             self.btn.bind("<Button-4>", lambda e: self.step(-1))
@@ -6439,12 +6534,14 @@ def small_button(parent, palette, icon, cmd, tip):
     b = tk.Label(parent, image=img, bg=bg, relief="raised", bd=1,
                  width=28, height=11, cursor="hand2")
     b._xzn_img = img
-    style_button(b, p)
-    classic = BUTTON_STYLE == "Classic"
-    b.bind("<Enter>", lambda e: b.config(bg=lighten(bg, 0.15)), add="+")
-    b.bind("<Leave>", lambda e: b.config(bg=bg, **({"relief": "raised"} if classic else {})), add="+")
-    b.bind("<ButtonPress-1>", lambda e: (b.config(relief="sunken") if classic else None, "break")[1])
-    b.bind("<ButtonRelease-1>", lambda e: (b.config(relief="raised") if classic else None,
+    register_button(b, p)
+
+    def press(down):
+        if BUTTON_STYLE == "Classic":       # pressed look only for Classic
+            b.config(relief="sunken" if down else "raised")
+    b.bind("<Leave>", lambda e: press(False), add="+")
+    b.bind("<ButtonPress-1>", lambda e: (press(True), "break")[1])
+    b.bind("<ButtonRelease-1>", lambda e: (press(False),
            cmd() if 0 <= e.x < b.winfo_width() and 0 <= e.y < b.winfo_height() else None))
     Tooltip(b, tip, p)
     return b
@@ -7595,15 +7692,50 @@ class App:
             return
         BUTTON_STYLE = style
         self._persist_settings()
-        self._rebuild_ui()
+        try:
+            self._rebuild_ui()
+        finally:
+            self._restyle_open_windows()
 
     def apply_accent(self, accent_hex, persist=False, rebuild=True):
+        old = self.palette
         self.accent = accent_hex
         self.palette = build_palette(accent_hex)
         if persist:
             self._persist_settings()
         if rebuild:
-            self._rebuild_ui()
+            try:
+                self._rebuild_ui()
+            finally:
+                # always, even if rebuilding the main window hit a problem
+                self._restyle_open_windows(old)
+
+    def _restyle_open_windows(self, old_palette=None):
+        """Open tool windows (EQ, CD, video, tags, ...) take on the new
+        colors and button style right away, without being closed - so
+        nothing typed or running gets lost."""
+        try:
+            # windows that keep the colors for later drawing (progress bar,
+            # status text, ...) get the new palette too
+            for name in ("_cd_win", "_eq_win", "_video_win", "_tag_win", "_help_win"):
+                obj = getattr(self, name, None)
+                if obj is not None and hasattr(obj, "palette") and hasattr(obj, "win"):
+                    obj.palette = self.palette
+        except Exception:
+            _log_swallowed()
+        done = 0
+        for top in list(self.root.winfo_children()):
+            try:                              # one window failing must not stop the others
+                if _wclass(top) != "Toplevel":
+                    continue
+                if old_palette is not None and old_palette is not self.palette:
+                    recolor_tree(top, old_palette, self.palette)
+                else:
+                    restyle_buttons(top, self.palette)
+                done += 1
+            except Exception as e:
+                print(f"[XZN] Restyling window {top}: {type(e).__name__}: {e}")
+        print(f"[XZN] Open windows updated to the new look: {done}")
 
     def _rebuild_ui(self):
         state_keep = {
@@ -7680,8 +7812,11 @@ class App:
         self.root.after(80, self._apply_alpha_to_windows)
         self._apply_frame()
         for frame in getattr(self, "_own_frames", []):
-            if _alive(frame.win):
-                frame.recolor(self.palette)
+            try:
+                if _alive(frame.win):
+                    frame.recolor(self.palette)
+            except Exception as e:
+                print(f"[XZN] Title row recolor ({frame.title}): {e}")
 
     def _icon(self, name, active=False):
         """Theme-colored PhotoImage for a button icon (cached)."""
@@ -7743,8 +7878,6 @@ class App:
                            font=FONT_BTN, padx=0 if icon else 8, pady=0 if icon else 3,
                            relief="raised", bd=1, cursor="hand2", **extra)
             btn.bind("<Button-1>", lambda e: cmd())
-            btn.bind("<Enter>", lambda e: btn.config(bg=hover_bg))
-            btn.bind("<Leave>", lambda e: btn.config(bg=bg_color))
         else:
             if icon:
                 extra.update(padx=10)
@@ -7755,7 +7888,7 @@ class App:
                             activebackground=hover_bg,
                             activeforeground=fg_color,
                             relief="raised", bd=1, font=FONT_BTN, takefocus=0, **extra)
-        style_button(btn, p)
+        register_button(btn, p, bg)
         if icon:
             btn._xzn_icon = (icon, False)
             btn._xzn_img = extra["image"]        # keep the image alive
