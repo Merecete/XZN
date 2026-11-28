@@ -621,6 +621,7 @@ def load_settings():
         "viz_style": 0,
         "playlist_hidden": False,
         "custom_frame": True,
+        "button_style": "Classic",
         "volume": 85,
         "balance": 50,
         "resume": None,
@@ -675,6 +676,8 @@ def load_settings():
             cf = data.get("custom_frame")
             if isinstance(cf, bool):
                 defaults["custom_frame"] = cf
+            if data.get("button_style") in BUTTON_STYLES:
+                defaults["button_style"] = data["button_style"]
             for key in ("volume", "balance"):
                 v = data.get(key)
                 if isinstance(v, (int, float)) and not isinstance(v, bool):
@@ -709,6 +712,7 @@ def save_settings(state):
             "volume": int(state.get("volume", 85)),
             "balance": int(state.get("balance", 50)),
             "custom_frame": bool(state.get("custom_frame", True)),
+            "button_style": state.get("button_style", "Classic"),
             "resume": state.get("resume"),
             "cd": dict(state.get("cd") or {}),
         }
@@ -932,12 +936,58 @@ def _apply_hero_fade(img, palette):
     return Image.alpha_composite(img_rgba, fade).convert("RGB")
 
 
+# ------------------------------------------------------------------------
+# Button styles (chosen in the Color Scheme window)
+# ------------------------------------------------------------------------
+# Classic - slightly raised 3D buttons (the original look)
+# Flat    - plain surfaces without edges
+# Outline - dark buttons with a thin line in the accent color
+# All three have the same outer size, so the layout never shifts.
+BUTTON_STYLES = ("Classic", "Flat", "Outline")
+BUTTON_STYLE = "Classic"
+
+
+def button_bg(palette, bg=None, style=None):
+    """Background of a button in the current style."""
+    style = style or BUTTON_STYLE
+    if style == "Outline" and bg in (None, palette["RAISED"]):
+        return palette["PANEL"]
+    return bg or palette["RAISED"]
+
+
+def style_button(w, palette, active=False, style=None):
+    """Give a button the edge of the current style. active = switched on
+    (REP, EQ on, shuffle ...): sunken (Classic) or an accent line."""
+    style = style or BUTTON_STYLE
+    w._xzn_active = active
+    if style == "Classic":
+        w.config(relief="sunken" if active else "raised", bd=1, highlightthickness=0)
+        return
+    if style == "Flat":
+        try:
+            calm = w.master.cget("bg")
+        except Exception:
+            calm = palette["PANEL"]
+        ring = palette["ACCENT_LO"] if active else calm
+    else:
+        ring = palette["ACCENT"] if active else palette["ACCENT_LO"]
+    w.config(relief="flat", bd=0, highlightthickness=1,
+             highlightbackground=ring, highlightcolor=ring)
+    if style == "Outline" and not getattr(w, "_xzn_glow", False):
+        w._xzn_glow = True               # the line lights up under the mouse
+        w.bind("<Enter>", lambda e: w.config(highlightbackground=palette["ACCENT"],
+                                             highlightcolor=palette["ACCENT"]), add="+")
+        w.bind("<Leave>", lambda e: w.config(
+            highlightbackground=palette["ACCENT"] if w._xzn_active else palette["ACCENT_LO"],
+            highlightcolor=palette["ACCENT"] if w._xzn_active else palette["ACCENT_LO"]), add="+")
+
+
 def make_flat_button(parent, text, cmd, palette, width=None,
                      bg=None, fg=None, font=None, padx=14, pady=4):
     """
     Cross-platform button that respects bg/fg on macOS too.
     """
-    bg_color = bg if bg is not None else palette["RAISED"]
+    bg_color = button_bg(palette, bg)
     fg_color = fg if fg is not None else palette["WHITE"]
     font_use = font if font is not None else FONT_UI_B
 
@@ -948,6 +998,7 @@ def make_flat_button(parent, text, cmd, palette, width=None,
         lbl.bind("<Button-1>", lambda e: cmd())
         lbl.bind("<Enter>", lambda e: lbl.config(bg=lighten(bg_color, 0.15)))
         lbl.bind("<Leave>", lambda e: lbl.config(bg=bg_color))
+        style_button(lbl, palette)
         return lbl
     else:
         kw = dict(text=text, command=cmd, bg=bg_color, fg=fg_color,
@@ -957,7 +1008,9 @@ def make_flat_button(parent, text, cmd, palette, width=None,
                   padx=padx, pady=pady, takefocus=0)
         if width is not None:
             kw["width"] = width
-        return tk.Button(parent, **kw)
+        b = tk.Button(parent, **kw)
+        style_button(b, palette)
+        return b
 
 
 # ------------------------------------------------------------------------
@@ -3421,11 +3474,20 @@ class ThemeWindow:
         frame = tk.Frame(self.win, bg=p["PANEL"], padx=18, pady=16)
         frame.pack(fill="both", expand=True)
 
-        tk.Label(frame, text="Accent Color",
-                 font=("Helvetica", 12, "bold"),
-                 bg=p["PANEL"], fg=p["ACCENT"]).pack(anchor="w")
+        # Two columns so the window stays compact: presets on the left,
+        # custom color and button style on the right.
+        cols = tk.Frame(frame, bg=p["PANEL"])
+        cols.pack(fill="x")
+        left = tk.Frame(cols, bg=p["PANEL"])
+        left.pack(side="left", anchor="n")
+        right = tk.Frame(cols, bg=p["PANEL"])
+        right.pack(side="left", anchor="n", padx=(24, 0))
 
-        grid = tk.Frame(frame, bg=p["PANEL"])
+        tk.Label(left, text="Accent Color",
+                 font=("Helvetica", 12, "bold"),
+                 bg=p["PANEL"], fg=p["ACCENT"]).pack(anchor="w", pady=(0, 4))
+
+        grid = tk.Frame(left, bg=p["PANEL"])
         grid.pack(fill="x")
 
         self.swatches = []
@@ -3449,17 +3511,17 @@ class ThemeWindow:
         # --- Custom color: hue strip + shade strip -------------------------
         import colorsys
         self._colorsys = colorsys
-        tk.Label(frame, text="Custom Color", font=("Helvetica", 12, "bold"),
-                 bg=p["PANEL"], fg=p["ACCENT"]).pack(anchor="w", pady=(12, 4))
+        tk.Label(right, text="Custom Color", font=("Helvetica", 12, "bold"),
+                 bg=p["PANEL"], fg=p["ACCENT"]).pack(anchor="w", pady=(0, 4))
         r, g, b = (v / 255 for v in hex_to_rgb(app.accent))
         self._hue, self._light, _sat = colorsys.rgb_to_hls(r, g, b)
         self._light = min(0.94, max(0.06, self._light))
         self._strip_w, self._strip_h = 162, 16
-        self.hue_canvas = tk.Canvas(frame, width=self._strip_w, height=self._strip_h,
+        self.hue_canvas = tk.Canvas(right, width=self._strip_w, height=self._strip_h,
                                     highlightthickness=1, highlightbackground=p["SUNKEN"],
                                     bd=0, cursor="hand2")
         self.hue_canvas.pack(anchor="w")
-        self.shade_canvas = tk.Canvas(frame, width=self._strip_w, height=self._strip_h,
+        self.shade_canvas = tk.Canvas(right, width=self._strip_w, height=self._strip_h,
                                       highlightthickness=1, highlightbackground=p["SUNKEN"],
                                       bd=0, cursor="hand2")
         self.shade_canvas.pack(anchor="w", pady=(6, 0))
@@ -3471,7 +3533,7 @@ class ThemeWindow:
             for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
                 cv.bind(seq, lambda e, w=which: self._on_strip_wheel(e, w))
 
-        crow = tk.Frame(frame, bg=p["PANEL"])
+        crow = tk.Frame(right, bg=p["PANEL"])
         crow.pack(fill="x", pady=(8, 0))
         is_custom = app.accent.lower() not in {c.lower() for _n, c in PRESET_COLORS}
         self.custom_border = tk.Frame(crow, bg=p["ACCENT"] if is_custom else p["SUNKEN"], padx=2, pady=2)
@@ -3483,6 +3545,25 @@ class ThemeWindow:
         self.hex_lbl.pack(side="left", padx=(8, 0))
         self._strip_images = {}
         self._draw_strips()
+
+        # --- Button style: each choice shown in its own look -------------
+        tk.Label(right, text="Button Style", font=("Helvetica", 12, "bold"),
+                 bg=p["PANEL"], fg=p["ACCENT"]).pack(anchor="w", pady=(14, 4))
+        srow = tk.Frame(right, bg=p["PANEL"])
+        srow.pack(anchor="w")
+        self.style_buttons = {}
+        for name in BUTTON_STYLES:
+            current = name == BUTTON_STYLE
+            bg = button_bg(p, style=name)
+            b = tk.Label(srow, text=name, font=FONT_UI_B, bg=bg,
+                         fg=p["ACCENT"] if current else p["WHITE"],
+                         padx=8, pady=3, cursor="hand2")
+            style_button(b, p, active=current, style=name)
+            b.pack(side="left", padx=(0, 6))
+            b.bind("<Button-1>", lambda e, n=name: self._pick_style(n))
+            b.bind("<Enter>", lambda e, w=b, c=bg: w.config(bg=lighten(c, 0.15)), add="+")
+            b.bind("<Leave>", lambda e, w=b, c=bg: w.config(bg=c), add="+")
+            self.style_buttons[name] = b
 
         btn_row = tk.Frame(frame, bg=p["PANEL"])
         btn_row.pack(fill="x", pady=(14, 0))
@@ -3571,6 +3652,18 @@ class ThemeWindow:
         except Exception:
             _log_swallowed()
         self.app.apply_accent(color, persist=True, rebuild=True)
+
+    def _pick_style(self, name):
+        """New button style for everything; the window opens again right
+        away, so the styles can be compared."""
+        if name == BUTTON_STYLE:
+            return
+        try:
+            self.win.destroy()
+        except Exception:
+            _log_swallowed()
+        self.app.set_button_style(name)
+        self.app.root.after(50, self.app.show_theme)
 
 # ------------------------------------------------------------------------
 # ------------------------------------------------------------------------
@@ -3743,7 +3836,7 @@ class FlatOptionMenu:
         self.on_change = on_change
         self._popup = None
 
-        bg_color = palette["RAISED"]
+        bg_color = button_bg(palette)
         fg_color = palette["WHITE"]
 
         self.btn = tk.Label(
@@ -3753,6 +3846,7 @@ class FlatOptionMenu:
             relief="raised", bd=1, cursor="hand2",
             width=width, anchor="w",
         )
+        style_button(self.btn, palette)
         self.btn.bind("<Button-1>", self._open)
         self.btn.bind("<Enter>", lambda e: self.btn.config(bg=lighten(bg_color, 0.15)))
         self.btn.bind("<Leave>", lambda e: self.btn.config(bg=bg_color))
@@ -4080,8 +4174,8 @@ class EqualizerWindow:
     def _sync_on_button(self):
         en = bool(getattr(self.app, "_eq_enabled", True))
         self.btn_on.config(text="ON" if en else "OFF",
-                           fg=self.palette["ACCENT"] if en else self.palette["GRAY"],
-                           relief="sunken" if en else "raised")
+                           fg=self.palette["ACCENT"] if en else self.palette["GRAY"])
+        style_button(self.btn_on, self.palette, active=en)
 
     def _toggle_on(self):
         en = not bool(getattr(self.app, "_eq_enabled", True))
@@ -6340,15 +6434,17 @@ def send_to_running_instance(files, wait=3.0):
 def small_button(parent, palette, icon, cmd, tip):
     """Half-height button in the XZN button style (title rows)."""
     p = palette
-    bg = p["RAISED"]
+    bg = button_bg(p)
     img = ImageTk.PhotoImage(draw_icon(icon, 9, p["WHITE"]))
     b = tk.Label(parent, image=img, bg=bg, relief="raised", bd=1,
                  width=28, height=11, cursor="hand2")
     b._xzn_img = img
-    b.bind("<Enter>", lambda e: b.config(bg=lighten(bg, 0.15)))
-    b.bind("<Leave>", lambda e: b.config(bg=bg, relief="raised"))
-    b.bind("<ButtonPress-1>", lambda e: (b.config(relief="sunken"), "break")[1])
-    b.bind("<ButtonRelease-1>", lambda e: (b.config(relief="raised"),
+    style_button(b, p)
+    classic = BUTTON_STYLE == "Classic"
+    b.bind("<Enter>", lambda e: b.config(bg=lighten(bg, 0.15)), add="+")
+    b.bind("<Leave>", lambda e: b.config(bg=bg, **({"relief": "raised"} if classic else {})), add="+")
+    b.bind("<ButtonPress-1>", lambda e: (b.config(relief="sunken") if classic else None, "break")[1])
+    b.bind("<ButtonRelease-1>", lambda e: (b.config(relief="raised") if classic else None,
            cmd() if 0 <= e.x < b.winfo_width() and 0 <= e.y < b.winfo_height() else None))
     Tooltip(b, tip, p)
     return b
@@ -6884,6 +6980,10 @@ class App:
         self._start_balance = int(settings.get("balance", 50))
         # XZN's own title bar instead of the system one (see _apply_frame)
         self._custom_frame = bool(settings.get("custom_frame", True))
+        global BUTTON_STYLE
+        BUTTON_STYLE = settings.get("button_style", "Classic")
+        if BUTTON_STYLE not in BUTTON_STYLES:
+            BUTTON_STYLE = "Classic"
         self._frameless = False
         self._ui_tbar = None
         self._grips = {}
@@ -7306,6 +7406,7 @@ class App:
             "volume": int(round(float(self.vol_scale.get()))) if hasattr(self, "vol_scale")
                       else getattr(self, "_start_volume", 85),
             "custom_frame": bool(getattr(self, "_custom_frame", True)),
+            "button_style": BUTTON_STYLE,
             "balance": int(round(float(self.bal_scale.get()))) if hasattr(self, "bal_scale")
                        else getattr(self, "_start_balance", 50),
             "resume": self._resume_state(),
@@ -7487,6 +7588,15 @@ class App:
                 i = j
         return [p for p in paths if p]
 
+    def set_button_style(self, style):
+        """Classic / Flat / Outline for every button (Color Scheme window)."""
+        global BUTTON_STYLE
+        if style not in BUTTON_STYLES:
+            return
+        BUTTON_STYLE = style
+        self._persist_settings()
+        self._rebuild_ui()
+
     def apply_accent(self, accent_hex, persist=False, rebuild=True):
         self.accent = accent_hex
         self.palette = build_palette(accent_hex)
@@ -7547,7 +7657,8 @@ class App:
             self._set_icon(self.btn_play, "pause")
         if self.repeat_mode != 0:
             label = {1: "REP:ONE", 2: "REP:ALL"}[self.repeat_mode]
-            self.btn_rep.config(text=label, fg=self.palette["ACCENT"], relief="sunken")
+            self.btn_rep.config(text=label, fg=self.palette["ACCENT"])
+            style_button(self.btn_rep, self.palette, active=True)
 
         if state_keep["status_text"]:
             self.status_left.config(text=state_keep["status_text"], fg=self.palette["GRAY"])
@@ -7595,7 +7706,8 @@ class App:
         """Switch a button's icon; active = highlighted (accent color)."""
         try:
             img = self._icon(name, active)
-            btn.config(image=img, relief="sunken" if active else "raised")
+            btn.config(image=img)
+            style_button(btn, self.palette, active=active)
             btn._xzn_icon = (name, active)
             btn._xzn_img = img
         except Exception:
@@ -7605,7 +7717,7 @@ class App:
         """Flat button. icon: name of a drawn icon (see draw_icon), shown
         instead of the text; tip: hover explanation (str or callable)."""
         p = self.palette
-        bg_color = bg if bg else p["RAISED"]
+        bg_color = button_bg(p, bg)
         fg_color = p["WHITE"]
         hover_bg = lighten(bg_color, 0.15)
         # An icon button keeps a single space as text with compound="center"
@@ -7643,6 +7755,7 @@ class App:
                             activebackground=hover_bg,
                             activeforeground=fg_color,
                             relief="raised", bd=1, font=FONT_BTN, takefocus=0, **extra)
+        style_button(btn, p)
         if icon:
             btn._xzn_icon = (icon, False)
             btn._xzn_img = extra["image"]        # keep the image alive
@@ -9632,8 +9745,8 @@ class App:
         self.repeat_mode = (self.repeat_mode + 1) % 3
         label = {0: "REP:OFF", 1: "REP:ONE", 2: "REP:ALL"}[self.repeat_mode]
         on = self.repeat_mode != 0
-        self.btn_rep.config(text=label, fg=self.palette["ACCENT"] if on else self.palette["WHITE"],
-                            relief="sunken" if on else "raised")
+        self.btn_rep.config(text=label, fg=self.palette["ACCENT"] if on else self.palette["WHITE"])
+        style_button(self.btn_rep, self.palette, active=on)
 
     def _toggle_video_window(self):
         try:
