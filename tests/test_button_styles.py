@@ -11,8 +11,9 @@ def check(c, m):
 
 p = xzn.build_palette("#b48cff")
 
-def look(style, active=False, parent_bg="#123456"):
+def look(style, active=False, parent_bg="#123456", ring=False):
     w = mock.MagicMock()
+    w._xzn_ring = ring
     w.master.cget.return_value = parent_bg
     xzn.style_button(w, p, active=active, style=style)
     return w.config.call_args.kwargs
@@ -24,8 +25,11 @@ check(fl["relief"] == "flat" and fl["bd"] == 0 and fl["highlightthickness"] == 1
       and fl["highlightbackground"] == "#123456", "Flat: no edge (line in the color behind it)")
 check(look("Flat", True)["highlightbackground"] == p["ACCENT_LO"], "Flat: switched on = thin accent line")
 ol = look("Outline")
-check(ol["highlightbackground"] == p["ACCENT_LO"] and look("Outline", True)["highlightbackground"] == p["ACCENT"],
-      "Outline: accent line, brighter when switched on")
+check(ol["highlightbackground"] == "#123456" and look("Outline", True)["highlightbackground"] == p["ACCENT_LO"],
+      "Outline: plain text on the panel, no box (thin accent line only when switched on)")
+check(look("Outline", ring=True)["highlightbackground"] == p["ACCENT_LO"]
+      and look("Outline", True, ring=True)["highlightbackground"] == p["ACCENT"],
+      "Outline: the small title buttons keep their fine line")
 check(xzn.button_bg(p, style="Outline") == p["PANEL"] and xzn.button_bg(p, style="Flat") == p["RAISED"]
       and xzn.button_bg(p, "#ff0000", style="Outline") == "#ff0000",
       "Outline buttons are dark; explicit colors are kept")
@@ -75,13 +79,13 @@ window = FakeBtn([FakeBtn([b1]), b2])
 if True:
     xzn.BUTTON_STYLE = "Outline"
     xzn.restyle_buttons(window, p)
-check(b1.cfg["bg"] == p["PANEL"] and b1.cfg["highlightbackground"] == p["ACCENT_LO"] and b1.cfg["relief"] == "flat",
+check(b1.cfg["bg"] == p["PANEL"] and b1.cfg["highlightbackground"] == p["PANEL"] and b1.cfg["relief"] == "flat",
       "button inside an open window gets the new style")
-check(b2.cfg["bg"] == "#ff0000" and b2.cfg["highlightbackground"] == p["ACCENT"],
+check(b2.cfg["bg"] == "#ff0000" and b2.cfg["highlightbackground"] == p["ACCENT_LO"],
       "explicit colors and switched-on state are kept")
 for fn in b1.binds["<Enter>"]: fn(None)
-check(b1.cfg["bg"] == xzn.lighten(p["PANEL"], 0.15) and b1.cfg["highlightbackground"] == p["ACCENT"],
-      "hover uses the new colors (Outline line lights up)")
+check(b1.cfg["bg"] == xzn.lighten(p["PANEL"], 0.15) and b1.cfg["highlightbackground"] == p["PANEL"],
+      "hover uses the new colors (no box appears under the mouse)")
 for fn in b1.binds["<Leave>"]: fn(None)
 check(b1.cfg["bg"] == p["PANEL"], "and goes back to the new color")
 if True:

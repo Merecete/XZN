@@ -1126,14 +1126,18 @@ def style_button(w, palette, active=False, style=None):
     if style == "Classic":
         w.config(relief="sunken" if active else "raised", bd=1, highlightthickness=0)
         return
+    try:
+        calm = w.master.cget("bg")      # invisible: same color as behind
+    except Exception:
+        calm = palette["PANEL"]
     if style == "Flat":
-        try:
-            calm = w.master.cget("bg")
-        except Exception:
-            calm = palette["PANEL"]
         ring = palette["ACCENT_LO"] if active else calm
-    else:
+    elif getattr(w, "_xzn_ring", False):
         ring = palette["ACCENT"] if active else palette["ACCENT_LO"]
+    else:
+        # Outline: plain text on the panel, no box (as Windows shows it);
+        # only the small title buttons keep their fine line.
+        ring = palette["ACCENT_LO"] if active else calm
     w.config(relief="flat", bd=0, highlightthickness=1,
              highlightbackground=ring, highlightcolor=ring)
     if style == "Outline" and not getattr(w, "_xzn_glow", False):
@@ -1142,6 +1146,8 @@ def style_button(w, palette, active=False, style=None):
         def glow(on):
             if BUTTON_STYLE != "Outline" or getattr(w, "_xzn_own_style", None):
                 return
+            if not getattr(w, "_xzn_ring", False):
+                return                  # no line, so nothing to light up
             pal = getattr(w, "_xzn_palette", palette)
             c = pal["ACCENT"] if (on or w._xzn_active) else pal["ACCENT_LO"]
             w.config(highlightbackground=c, highlightcolor=c)
@@ -6606,6 +6612,7 @@ def small_button(parent, palette, icon, cmd, tip):
     b = tk.Label(parent, image=img, bg=bg, relief="raised", bd=1,
                  width=28, height=11, cursor="hand2")
     b._xzn_img = img
+    b._xzn_ring = True                  # keeps its fine line in Outline
     register_button(b, p)
 
     def press(down):
