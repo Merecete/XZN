@@ -966,6 +966,33 @@ def register_button(w, palette, bg=None):
     style_button(w, palette)
 
 
+# Set by the app: new XZN windows get the own title row (Linux, Windows)
+OWN_FRAMES = False
+
+
+class XToplevel(tk.Toplevel):
+    """Window of XZN (Info, CD, EQ, Video, ...). With XZN's own title bars
+    it never shows the system frame, not even for a moment: on Windows the
+    frame is off before the window first appears; on Linux the window is
+    created hidden, gets the no-frame hint and only then is shown (GNOME
+    would otherwise draw its title bar first and remove it a moment later)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if not OWN_FRAMES or IS_MAC:
+            return
+        try:
+            if IS_WINDOWS:
+                self.overrideredirect(True)
+            else:
+                self.withdraw()
+                self.update_idletasks()      # creates the window, still hidden
+                _x11_set_decorations(self, False)
+                self.deiconify()             # shown at the next idle moment
+        except Exception as e:
+            print(f"[XZN] Window frame (new window): {e}")
+
+
 def _wclass(w):
     """Tk class of a widget ("Button", "Canvas", "Toplevel", ...)."""
     try:
@@ -2477,7 +2504,7 @@ class VideoWindow:
     def __init__(self, master, app=None):
         self.master = master
         self.app = app
-        self.win = tk.Toplevel(master)
+        self.win = XToplevel(master)
         self.win.title("Video – XZN")
         self.win.configure(bg="#0a0812")
         self.win.geometry("960x540")
@@ -3167,7 +3194,7 @@ def show_license_window(parent, palette, app=None):
         except Exception:
             _log_swallowed()
     p = palette
-    win = tk.Toplevel(parent)
+    win = XToplevel(parent)
     win.title("License – XZN")
     win.configure(bg=p["PANEL"])
     win.geometry("620x520")
@@ -3285,7 +3312,7 @@ class InfoWindow:
     def __init__(self, master, palette, app):
         self.master = master
         self.app = app
-        self.win = tk.Toplevel(master)
+        self.win = XToplevel(master)
         self.win.title("Info – XZN")
         self.win.configure(bg=palette["PANEL"])
         self.win.resizable(False, False)
@@ -3460,7 +3487,7 @@ class ShortcutsWindow:
     def __init__(self, master, app):
         self.app = app
         p = app.palette
-        self.win = tk.Toplevel(master)
+        self.win = XToplevel(master)
         self.win.title("Shortcuts – XZN")
         self.win.configure(bg=p["PANEL"])
         self.win.resizable(False, False)
@@ -3552,7 +3579,7 @@ class ThemeWindow:
     def __init__(self, master, app):
         self.app = app
         self.master = master
-        self.win = tk.Toplevel(master)
+        self.win = XToplevel(master)
         self.win.title("Color Scheme")
         self.win.configure(bg=app.palette["PANEL"])
         self.win.resizable(False, False)
@@ -4148,7 +4175,7 @@ class EqualizerWindow:
         self.app = app
         self.master = master
         self.palette = app.palette
-        self.win = tk.Toplevel(master)
+        self.win = XToplevel(master)
         self.win.title("Equalizer – XZN")
         self.win.configure(bg=self.palette["PANEL"])
         self.win.resizable(False, False)
@@ -4353,7 +4380,7 @@ class TagEditorWindow:
         self._entries = {}
 
         p = self.palette
-        self.win = tk.Toplevel(master)
+        self.win = XToplevel(master)
         self.win.title(f"Edit Tags – {os.path.basename(path)}")
         self.win.configure(bg=p["PANEL"])
         self.win.resizable(False, False)
@@ -5686,7 +5713,7 @@ class CdWindow:
         self.app = app
         p = app.palette
         self.palette = p
-        self.win = tk.Toplevel(master)
+        self.win = XToplevel(master)
         self.win.title("CD – XZN")
         self.win.configure(bg=p["PANEL"])
         self.win.resizable(True, True)
@@ -8349,6 +8376,8 @@ class App:
             print(f"[XZN] The window manager keeps its title bar ({top} px): "
                   f"using the system title bar")
             _X11_FRAME_IGNORED = True
+            global OWN_FRAMES
+            OWN_FRAMES = False
             self._custom_frame = False
             self._persist_settings()
             for frame in getattr(self, "_own_frames", []):
@@ -8423,6 +8452,8 @@ class App:
                 return
         changed = frameless != self._frameless
         self._frameless = frameless
+        global OWN_FRAMES
+        OWN_FRAMES = frameless              # new windows start without frame
         try:
             # a thin border in the theme color: drawn by Windows itself
             # (fits the rounded corners), by Tk elsewhere
