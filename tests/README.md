@@ -31,6 +31,7 @@ your real XZN settings.
 | `test_playlist_drag.py` | Reordering the playlist by dragging rows with the mouse |
 | `test_titlebar.py` | XZN's own title bar (main and tool windows): per system, moving, resizing at the edges, minimize, switching back |
 | `test_button_styles.py` | Button styles (Classic / Flat / Outline) and the two-column Color Scheme window |
+| `test_file_browser.py` | XZN's own file browser: filters, places, XZN or system dialog, remembered folders |
 | `test_build_spec.py` | `installer/xzn.spec` bundles all files, scipy and the right version |
 
 What these tests can't cover: real audio output, the look of the

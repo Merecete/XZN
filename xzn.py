@@ -37,6 +37,7 @@ Released under the BSD 3-Clause License. See LICENSE.txt for details.
 """
 import os
 import sys
+import fnmatch
 import json
 import time
 import queue
@@ -626,6 +627,7 @@ def load_settings():
         "balance": 50,
         "resume": None,
         "cd": {},
+        "dialog_dirs": {},
     }
     try:
         if os.path.isfile(SETTINGS_PATH):
@@ -685,6 +687,10 @@ def load_settings():
             cd = data.get("cd")
             if isinstance(cd, dict):
                 defaults["cd"] = cd
+            dd = data.get("dialog_dirs")
+            if isinstance(dd, dict):
+                defaults["dialog_dirs"] = {k: v for k, v in dd.items()
+                                           if isinstance(k, str) and isinstance(v, str)}
             res = data.get("resume")
             if isinstance(res, dict) and isinstance(res.get("path"), str) \
                     and isinstance(res.get("pos"), (int, float)):
@@ -715,6 +721,7 @@ def save_settings(state):
             "button_style": state.get("button_style", "Classic"),
             "resume": state.get("resume"),
             "cd": dict(state.get("cd") or {}),
+            "dialog_dirs": dict(state.get("dialog_dirs") or {}),
         }
         with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
@@ -3914,6 +3921,10 @@ def draw_icon(name, size, color):
     elif name == "close":
         d.line(P((24, 24), (76, 76)), fill=rgb, width=max(1, int(w * 0.8)))
         d.line(P((76, 24), (24, 76)), fill=rgb, width=max(1, int(w * 0.8)))
+    elif name == "back":                 # file browser: previous folder
+        d.polygon(P((16, 50), (50, 18), (50, 38), (84, 38), (84, 62), (50, 62), (50, 82)), fill=rgb)
+    elif name == "up":                   # file browser: parent folder
+        d.polygon(P((50, 14), (84, 50), (62, 50), (62, 86), (38, 86), (38, 50), (16, 50)), fill=rgb)
     return img.resize((size, size), Image.Resampling.LANCZOS)
 
 
@@ -6081,7 +6092,7 @@ class CdWindow:
         threading.Thread(target=work, daemon=True).start()
 
     def pick_outdir(self):
-        d = filedialog.askdirectory(title="Rip CDs to …", initialdir=self.outdir, parent=self.win)
+        d = self.app.ask_file("dir", "rip", "Rip CDs to", initialdir=self.outdir, parent=self.win)
         if d:
             self.outdir = d
             self.outdir_lbl.config(text=d)
@@ -7128,6 +7139,753 @@ def _mac_fullsize(win, on):
     return True
 
 
+# ------------------------------------------------------------------------
+# XZN's own file browser (instead of the system's file dialogs)
+# ------------------------------------------------------------------------
+def _win_known_folder(guid):
+    """Windows: path of a known folder (follows OneDrive / moved folders)."""
+    import ctypes
+    import uuid
+    from ctypes import wintypes
+
+    class GUID(ctypes.Structure):
+        _fields_ = [("d1", ctypes.c_uint32), ("d2", ctypes.c_uint16),
+                    ("d3", ctypes.c_uint16), ("d4", ctypes.c_ubyte * 8)]
+    u = uuid.UUID(guid)
+    g = GUID(u.fields[0], u.fields[1], u.fields[2],
+             (ctypes.c_ubyte * 8).from_buffer_copy(u.bytes[8:]))
+    out = ctypes.c_wchar_p()
+    shell = ctypes.windll.shell32
+    shell.SHGetKnownFolderPath.argtypes = [ctypes.POINTER(GUID), wintypes.DWORD,
+                                           wintypes.HANDLE, ctypes.POINTER(ctypes.c_wchar_p)]
+    if shell.SHGetKnownFolderPath(ctypes.byref(g), 0, None, ctypes.byref(out)) != 0:
+        return None
+    try:
+        return out.value
+    finally:
+        ctypes.windll.ole32.CoTaskMemFree(out)
+
+
+def _xdg_user_dirs():
+    """Linux: the user's folders from ~/.config/user-dirs.dirs
+    (they have local names, e.g. ~/Musik)."""
+    found = {}
+    cfg = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                       "user-dirs.dirs")
+    try:
+        with open(cfg, "r", encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r'\s*XDG_([A-Z]+)_DIR="(.*)"', line)
+                if m:
+                    found[m.group(1)] = m.group(2).replace("$HOME", os.path.expanduser("~"))
+    except Exception:
+        pass
+    return found
+
+
+def file_places():
+    """Folders for the left side of the file browser: [(label, path)]."""
+    home = os.path.expanduser("~")
+    names = [("Desktop", "DESKTOP"), ("Documents", "DOCUMENTS"), ("Downloads", "DOWNLOAD"),
+             ("Music", "MUSIC"), ("Pictures", "PICTURES"), ("Videos", "VIDEOS")]
+    paths = {}
+    if IS_WINDOWS:
+        guids = {"DESKTOP": "B4BFCC3A-DB2C-424C-B029-7FE99A87C641",
+                 "DOCUMENTS": "FDD39AD0-238F-46AF-ADB4-6C85480369C7",
+                 "DOWNLOAD": "374DE290-123F-4565-9164-39C4925E467B",
+                 "MUSIC": "4BD8D571-6D19-48D3-BE97-422220080E43",
+                 "PICTURES": "33E28130-4E1E-4676-835A-98395C3BC3BB",
+                 "VIDEOS": "18989B1D-99B5-455B-841C-AB7C74E4DDFC"}
+        for key, guid in guids.items():
+            try:
+                paths[key] = _win_known_folder(guid)
+            except Exception:
+                paths[key] = None
+    elif not IS_MAC:
+        paths = _xdg_user_dirs()
+    defaults = {"DESKTOP": "Desktop", "DOCUMENTS": "Documents", "DOWNLOAD": "Downloads",
+                "MUSIC": "Music", "PICTURES": "Pictures",
+                "VIDEOS": "Movies" if IS_MAC else "Videos"}
+    out = [("Home", home)]
+    for label, key in names:
+        p = paths.get(key) or os.path.join(home, defaults[key])
+        if p and os.path.isdir(p) and os.path.normpath(p) != os.path.normpath(home):
+            out.append((label, p))
+    return out
+
+
+def file_drives():
+    """Drives / mounted media: [(label, path)]."""
+    out = []
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            k = ctypes.windll.kernel32
+            old = k.SetErrorMode(1)              # no "insert a disk" pop-ups
+            try:
+                mask = k.GetLogicalDrives()
+                for i in range(26):
+                    if not mask & (1 << i):
+                        continue
+                    root = f"{chr(65 + i)}:\\"
+                    label = ""
+                    if k.GetDriveTypeW(root) == 3:      # fixed disk: show its name
+                        buf = ctypes.create_unicode_buffer(261)
+                        if k.GetVolumeInformationW(root, buf, 261, None, None, None, None, 0):
+                            label = buf.value
+                    out.append((f"{label} ({root[:2]})" if label else root[:2], root))
+            finally:
+                k.SetErrorMode(old)
+        except Exception:
+            out = [("C:", "C:\\")]
+        return out
+    if IS_MAC:
+        try:
+            for n in sorted(os.listdir("/Volumes")):
+                p = os.path.join("/Volumes", n)
+                if os.path.isdir(p) and not n.startswith("."):
+                    out.append((n, p))
+        except Exception:
+            pass
+        return out or [("/", "/")]
+    out.append(("File system", "/"))
+    user = os.environ.get("USER") or os.path.basename(os.path.expanduser("~"))
+    for base in (f"/media/{user}", f"/run/media/{user}", "/mnt"):
+        try:
+            for n in sorted(os.listdir(base)):
+                p = os.path.join(base, n)
+                if os.path.isdir(p) and not n.startswith("."):
+                    out.append((n, p))
+        except Exception:
+            pass
+    return out
+
+
+def _fmt_size(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024.0
+    return ""
+
+
+def _patterns_match(name, patterns):
+    low = name.lower()
+    for pat in patterns:
+        if pat in ("*", "*.*"):
+            return True
+        if fnmatch.fnmatch(low, pat.lower()):
+            return True
+    return False
+
+
+class FileBrowser:
+    """XZN's own window for choosing files and folders, in the player's
+    colors and with its title bar. mode: "open", "save" or "dir".
+    show() returns what tkinter's file dialogs return: a path, a tuple
+    of paths (multiple=True) or "" / () when cancelled."""
+
+    DATE_W = 16
+    SIZE_W = 9
+
+    def __init__(self, app, mode="open", title="Open", filetypes=None, initialdir=None,
+                 multiple=False, defaultextension="", initialfile="", preview=False,
+                 parent=None, ok_text=None):
+        self.app = app
+        self.p = p = app.palette
+        self.mode = mode
+        self.multiple = multiple and mode == "open"
+        self.defaultextension = defaultextension
+        self.filetypes = [(n, pat.split()) for n, pat in (filetypes or [("All files", "*")])]
+        self.result = () if self.multiple else ""
+        self.show_hidden = False
+        self.sort_key, self.sort_rev = "name", False
+        self.entries = []                 # [(name, is_dir, size, mtime)]
+        self.history = []
+        self._find, self._find_t = "", 0.0
+        self._confirm = None              # file to overwrite, after one warning
+        self._preview_job = None
+        self._preview_img = None
+        self._last_cols = 0
+        parent = parent or app.root
+
+        win = self.win = XToplevel(parent)
+        win.title(title)
+        win.configure(bg=p["BG"])
+        win.transient(parent)
+        win.minsize(560, 340)
+        win.protocol("WM_DELETE_WINDOW", self.cancel)
+        try:
+            apply_window_icon(win)
+        except Exception:
+            pass
+
+        self.list_bg = darken(p["BG"], 0.65) if luminance(p["BG"]) < 0.5 else "#ffffff"
+        self.sel_bg = mix(p["PANEL"], p["ACCENT"], 0.35)
+        body = tk.Frame(win, bg=p["BG"])
+        body.pack(fill="both", expand=True, padx=8, pady=(6, 8))
+
+        # --- path row --------------------------------------------------
+        top = tk.Frame(body, bg=p["PANEL"])
+        top.pack(fill="x", pady=(0, 6))
+        self._small(top, "", self.back, "Back (Alt+Left)", icon="back").pack(side="left", padx=(6, 2), pady=6)
+        self._small(top, "", self.up, "Up one folder (Backspace)", icon="up").pack(side="left", padx=2, pady=6)
+        self.path_var = tk.StringVar()
+        self.path_entry = tk.Entry(top, textvariable=self.path_var, bg=self.list_bg, fg=p["WHITE"],
+                                   insertbackground=p["ACCENT"], relief="flat", bd=4,
+                                   highlightthickness=1, highlightbackground=p["ACCENT_LO"],
+                                   highlightcolor=p["ACCENT"], font=FONT_UI)
+        self.path_entry.pack(side="left", fill="x", expand=True, padx=(6, 6), pady=6)
+        self.path_entry.bind("<Return>", lambda e: self.go(self.path_var.get()))
+        self.hidden_btn = self._small(top, "HIDDEN", self.toggle_hidden, "Show hidden files (Ctrl+H)")
+        self.hidden_btn.pack(side="right", padx=(2, 6), pady=6)
+
+        # --- places | list | preview ------------------------------------
+        mid = tk.Frame(body, bg=p["BG"])
+        mid.pack(fill="both", expand=True)
+
+        side = tk.Frame(mid, bg=p["PANEL"])
+        side.pack(side="left", fill="y", padx=(0, 6))
+        self.places = []
+        self.place_list = tk.Listbox(side, width=18, bd=0, highlightthickness=0, activestyle="none",
+                                     exportselection=False, bg=p["PANEL"], fg=p["WHITE"],
+                                     font=FONT_UI, selectbackground=self.sel_bg,
+                                     selectforeground=p["WHITE"], cursor="hand2")
+        self.place_list.pack(fill="both", expand=True, padx=4, pady=4)
+        self._fill_places()
+        self.place_list.bind("<<ListboxSelect>>", self._on_place)
+
+        if preview:
+            pv = tk.Frame(mid, bg=p["PANEL"], width=190)
+            pv.pack(side="right", fill="y", padx=(6, 0))
+            pv.pack_propagate(False)
+            tk.Label(pv, text="PREVIEW", bg=p["PANEL"], fg=p["GRAY"], font=FONT_UI_B).pack(pady=(8, 4))
+            self.preview_lbl = tk.Label(pv, bg=self.list_bg, width=170, height=130,
+                                        text="", fg=p["GRAY"], font=FONT_UI)
+            self.preview_lbl.pack(padx=10)
+            self.preview_info = tk.Label(pv, text="", bg=p["PANEL"], fg=p["GRAY"], font=FONT_UI,
+                                         wraplength=170, justify="center")
+            self.preview_info.pack(pady=6, padx=6)
+        else:
+            self.preview_lbl = None
+
+        lst = tk.Frame(mid, bg=p["PANEL"])
+        lst.pack(side="left", fill="both", expand=True)
+        lrow = tk.Frame(lst, bg=p["PANEL"])
+        lrow.pack(fill="both", expand=True, padx=4, pady=4)
+        lrow.grid_columnconfigure(0, weight=1)
+        lrow.grid_rowconfigure(1, weight=1)
+        self.font = tkfont.Font(family="Courier New", size=9)
+        # Column titles in the list's own font, so they sit right above
+        # their columns; click one to sort by it.
+        self.head = tk.Label(lrow, text="", bg=p["PANEL"], fg=p["GRAY"], font=self.font,
+                             anchor="w", padx=0, pady=2, cursor="hand2")
+        self.head.grid(row=0, column=0, sticky="ew")
+        self.head.bind("<Button-1>", self._on_head_click)
+        self.listbox = tk.Listbox(lrow, selectmode="extended" if self.multiple else "browse",
+                                  bd=0, highlightthickness=0, exportselection=False,
+                                  bg=self.list_bg, fg=p["WHITE"], font=self.font,
+                                  selectbackground=self.sel_bg, selectforeground=p["WHITE"],
+                                  activestyle="none")
+        self.scale = tk.Scale(lrow, from_=0, to=1, orient="vertical", showvalue=False,
+                              resolution=0.001, bg=p["PANEL"], fg=p["ACCENT"],
+                              troughcolor=p["SUNKEN"], highlightthickness=0, sliderrelief="flat",
+                              width=14, command=lambda v: self.listbox.yview_moveto(float(v)))
+        self.listbox.configure(yscrollcommand=self._sync_scale)
+        self.listbox.grid(row=1, column=0, sticky="nsew")
+        self.scale.grid(row=1, column=1, sticky="ns", padx=(2, 0))
+        lb = self.listbox
+        lb.bind("<Double-Button-1>", lambda e: self.activate())
+        lb.bind("<Return>", lambda e: self.activate())
+        lb.bind("<BackSpace>", lambda e: self.up())
+        lb.bind("<<ListboxSelect>>", lambda e: self._on_select())
+        lb.bind("<Configure>", lambda e: self._render(only_if_width_changed=True))
+        lb.bind("<Key>", self._type_find)
+        if self.multiple:
+            for k in ("<Control-a>", "<Command-a>"):
+                try:
+                    lb.bind(k, lambda e: (lb.selection_set(0, "end"), self._on_select(), "break")[2])
+                except tk.TclError:
+                    pass
+
+        # --- bottom row: name, type, buttons -----------------------------
+        bot = tk.Frame(body, bg=p["PANEL"])
+        bot.pack(fill="x", pady=(6, 0))
+        r1 = tk.Frame(bot, bg=p["PANEL"])
+        r1.pack(fill="x", padx=6, pady=(6, 3))
+        tk.Label(r1, text="Folder:" if mode == "dir" else "File name:", bg=p["PANEL"],
+                 fg=p["GRAY"], font=FONT_UI, width=9, anchor="w").pack(side="left")
+        self.name_var = tk.StringVar(value=initialfile)
+        self.name_entry = tk.Entry(r1, textvariable=self.name_var, bg=self.list_bg, fg=p["WHITE"],
+                                   insertbackground=p["ACCENT"], relief="flat", bd=4,
+                                   highlightthickness=1, highlightbackground=p["ACCENT_LO"],
+                                   highlightcolor=p["ACCENT"], font=FONT_UI)
+        self.name_entry.pack(side="left", fill="x", expand=True, padx=(4, 6))
+        self.name_entry.bind("<Return>", lambda e: self.accept())
+        if mode != "dir" and len(self.filetypes) > 1:
+            self.type_var = tk.StringVar(value=self.filetypes[0][0])
+            longest = max(len(n) for n, _ in self.filetypes)
+            self.type_menu = FlatOptionMenu(r1, self.type_var, [n for n, _ in self.filetypes], p,
+                                            width=min(28, longest), on_change=lambda v: self.refresh())
+            self.type_menu.btn.pack(side="right")
+        else:
+            self.type_var = tk.StringVar(value=self.filetypes[0][0])
+        r2 = tk.Frame(bot, bg=p["PANEL"])
+        r2.pack(fill="x", padx=6, pady=(3, 6))
+        self.status = tk.Label(r2, text="", bg=p["PANEL"], fg=p["GRAY"], font=FONT_UI, anchor="w")
+        self.status.pack(side="left", fill="x", expand=True)
+        ok = ok_text or {"open": "OPEN", "save": "SAVE", "dir": "SELECT FOLDER"}[mode]
+        make_flat_button(r2, "CANCEL", self.cancel, p, font=FONT_BTN, padx=10).pack(side="right")
+        make_flat_button(r2, ok, self.accept, p, font=FONT_BTN, padx=10).pack(side="right", padx=(0, 6))
+
+        win.bind("<Escape>", lambda e: self.cancel())
+        win.bind("<Alt-Left>", lambda e: self.back())
+        win.bind("<Alt-Up>", lambda e: self.up())
+        for k in ("<Control-h>", "<Command-h>"):
+            try:
+                win.bind(k, lambda e: (self.toggle_hidden(), "break")[1])
+            except tk.TclError:
+                pass
+        for k in ("<Control-l>", "<Command-l>"):
+            try:
+                win.bind(k, lambda e: (self.path_entry.focus_set(),
+                                       self.path_entry.select_range(0, "end"), "break")[2])
+            except tk.TclError:
+                pass
+
+        start = initialdir if initialdir and os.path.isdir(initialdir) else os.path.expanduser("~")
+        self.cwd = None
+        self.go(start, remember=False)
+
+        # Size and place: over the window it was opened from
+        w, h = (900 if preview else 760), 480
+        try:
+            parent.update_idletasks()
+            px = parent.winfo_rootx() + parent.winfo_width() // 2
+            py = parent.winfo_rooty() + parent.winfo_height() // 2
+            sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+            x = max(0, min(px - w // 2, sw - w))
+            y = max(0, min(py - h // 2, sh - h - 40))
+            win.geometry(f"{w}x{h}+{x}+{y}")
+        except Exception:
+            win.geometry(f"{w}x{h}")
+        app._own_frame(win, title.upper(), resizable=True)
+        try:
+            app._apply_alpha_to_windows()
+        except Exception:
+            pass
+
+    # --- small helpers -------------------------------------------------
+    def _small(self, parent, text, cmd, tip, icon=None):
+        b = tk.Label(parent, text=text, bg=button_bg(self.p), fg=self.p["WHITE"], font=FONT_UI_B,
+                     padx=8, pady=1, relief="raised", bd=1, cursor="hand2")
+        if icon:
+            b._xzn_img = ImageTk.PhotoImage(draw_icon(icon, 12, self.p["WHITE"]))
+            b.config(image=b._xzn_img, padx=10, pady=3)
+        b.bind("<Button-1>", lambda e: cmd())
+        register_button(b, self.p)
+        try:
+            Tooltip(b, tip, self.p)
+        except Exception:
+            pass
+        return b
+
+    def _sync_scale(self, first, last):
+        try:
+            first, last = float(first), float(last)
+            self.scale.set(0 if last - first >= 1.0 else first)
+        except Exception:
+            pass
+
+    def _fill_places(self):
+        lb, p = self.place_list, self.p
+        lb.delete(0, "end")
+        self.places = []
+        for head, items in (("PLACES", file_places()), ("DRIVES", file_drives())):
+            if self.places:
+                lb.insert("end", "")
+                self.places.append(None)
+            lb.insert("end", head)
+            lb.itemconfig("end", fg=p["GRAY"], selectbackground=p["PANEL"], selectforeground=p["GRAY"])
+            self.places.append(None)
+            for label, path in items:
+                lb.insert("end", "  " + label)
+                self.places.append(path)
+
+    def _on_place(self, event=None):
+        sel = self.place_list.curselection()
+        if not sel:
+            return
+        path = self.places[sel[0]]
+        if path:
+            self.go(path)
+        self.place_list.selection_clear(0, "end")
+
+    # --- moving around -------------------------------------------------
+    def go(self, path, remember=True):
+        path = os.path.expanduser((path or "").strip().strip('"'))
+        if not path:
+            return
+        if os.path.isfile(path):
+            folder, name = os.path.split(path)
+            if self.mode != "dir":
+                self.go(folder, remember)
+                self.name_var.set(name)
+                return
+            path = folder
+        if IS_WINDOWS and re.fullmatch(r"[A-Za-z]:", path):
+            path += "\\"
+        try:
+            names = os.listdir(path)
+        except Exception as e:
+            self._say(f"Can't open: {getattr(e, 'strerror', None) or e}", err=True)
+            if self.cwd:
+                self.path_var.set(self.cwd)
+            return
+        if remember and self.cwd and os.path.normpath(path) != os.path.normpath(self.cwd):
+            self.history.append(self.cwd)
+        self.cwd = os.path.abspath(path)
+        self.path_var.set(self.cwd)
+        self.entries = []
+        for n in names:
+            full = os.path.join(self.cwd, n)
+            try:
+                st = os.stat(full)
+                is_dir = os.path.isdir(full)
+            except Exception:
+                continue
+            self.entries.append((n, is_dir, 0 if is_dir else st.st_size, st.st_mtime,
+                                 self._hidden(n, full)))
+        self._confirm = None
+        self.refresh()
+
+    @staticmethod
+    def _hidden(name, full):
+        if name.startswith("."):
+            return True
+        if IS_WINDOWS:
+            try:
+                return bool(os.stat(full).st_file_attributes & 2)
+            except Exception:
+                return False
+        return False
+
+    def up(self):
+        if not self.cwd:
+            return
+        parent = os.path.dirname(self.cwd.rstrip("\\/")) or self.cwd
+        if IS_WINDOWS and re.fullmatch(r"[A-Za-z]:", parent):
+            parent += "\\"
+        if os.path.normpath(parent) != os.path.normpath(self.cwd):
+            child = os.path.basename(self.cwd.rstrip("\\/"))
+            self.go(parent)
+            self._select_name(child)
+
+    def back(self):
+        if self.history:
+            path = self.history.pop()
+            self.go(path, remember=False)
+
+    def toggle_hidden(self):
+        self.show_hidden = not self.show_hidden
+        try:
+            style_button(self.hidden_btn, self.p, active=self.show_hidden)
+            self.hidden_btn._xzn_bg = button_bg(self.p) if not self.show_hidden else self.sel_bg
+            self.hidden_btn.config(bg=self.hidden_btn._xzn_bg)
+        except Exception:
+            pass
+        self.refresh()
+
+    def sort_by(self, key):
+        if self.sort_key == key:
+            self.sort_rev = not self.sort_rev
+        else:
+            self.sort_key, self.sort_rev = key, key != "name"
+        self.refresh()
+
+    # --- the list ------------------------------------------------------
+    def _patterns(self):
+        for n, pats in self.filetypes:
+            if n == self.type_var.get():
+                return pats
+        return ["*"]
+
+    def refresh(self):
+        pats = self._patterns()
+        rows = []
+        for e in self.entries:
+            name, is_dir, size, mtime, hidden = e
+            if hidden and not self.show_hidden:
+                continue
+            if not is_dir and (self.mode == "dir" or not _patterns_match(name, pats)):
+                continue
+            rows.append(e)
+        idx = {"name": 0, "size": 2, "mtime": 3}[self.sort_key]
+        dirs = [r for r in rows if r[1]]
+        files = [r for r in rows if not r[1]]
+        if self.sort_key == "name":
+            keyf = lambda r: r[0].lower()
+        else:
+            keyf = lambda r: (r[idx], r[0].lower())
+        dirs.sort(key=keyf if self.sort_key != "size" else (lambda r: r[0].lower()),
+                  reverse=self.sort_rev if self.sort_key != "size" else False)
+        files.sort(key=keyf, reverse=self.sort_rev)
+        self.rows = dirs + files
+        self._render()
+        n_dirs, n_files = len(dirs), len(files)
+        parts = []
+        if n_dirs:
+            parts.append(f"{n_dirs} folder{'s' if n_dirs != 1 else ''}")
+        if self.mode != "dir":
+            parts.append(f"{n_files} file{'s' if n_files != 1 else ''}")
+        self._say(", ".join(parts) if parts else "Empty folder")
+
+    def _render(self, only_if_width_changed=False):
+        lb = self.listbox
+        try:
+            cw = max(1, self.font.measure("0"))
+            cols = max(30, (lb.winfo_width() - 6) // cw)
+        except Exception:
+            cols = 80
+        if only_if_width_changed and cols == self._last_cols:
+            return
+        self._last_cols = cols
+        keep = [self.rows[i][0] for i in lb.curselection() if i < len(self.rows)] \
+            if hasattr(self, "rows") and lb.size() == len(self.rows) else []
+        name_w = max(10, cols - self.SIZE_W - self.DATE_W - 4)
+        self._name_w = name_w
+        mark = lambda k: ("▼" if self.sort_rev else "▲") if k == self.sort_key else " "
+        titles = (f"{' NAME ' + mark('name'):<{name_w}}  {'SIZE ' + mark('size'):>{self.SIZE_W}}"
+                  f"  {'MODIFIED ' + mark('mtime'):>{self.DATE_W}}")
+        self.head.config(text=titles)
+        lines = []
+        for name, is_dir, size, mtime, _h in self.rows:
+            label = " " + name + ("/" if is_dir else "")
+            if len(label) > name_w:
+                label = label[:name_w - 1] + "…"
+            sz = "" if is_dir else _fmt_size(size)
+            try:
+                dt = time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime))
+            except Exception:
+                dt = ""
+            lines.append(f"{label:<{name_w}}  {sz:>{self.SIZE_W}}  {dt:>{self.DATE_W}}")
+        lb.delete(0, "end")
+        if lines:
+            lb.insert("end", *lines)
+        for i, r in enumerate(self.rows):
+            if r[1]:
+                lb.itemconfig(i, fg=self.p["ACCENT_HI"] if luminance(self.list_bg) < 0.5
+                              else self.p["ACCENT_LO"])
+        for n in keep:
+            self._select_name(n, see=False, add=True)
+
+    def _on_head_click(self, event):
+        """Which column title was clicked: sort by that column."""
+        try:
+            col = event.x // max(1, self.font.measure("0"))
+        except Exception:
+            return
+        name_w = getattr(self, "_name_w", 40)
+        if col < name_w:
+            self.sort_by("name")
+        elif col < name_w + 2 + self.SIZE_W + 1:
+            self.sort_by("size")
+        else:
+            self.sort_by("mtime")
+
+    def _select_name(self, name, see=True, add=False):
+        for i, r in enumerate(getattr(self, "rows", [])):
+            if r[0] == name:
+                if not add:
+                    self.listbox.selection_clear(0, "end")
+                self.listbox.selection_set(i)
+                self.listbox.activate(i)
+                if see:
+                    self.listbox.see(i)
+                return True
+        return False
+
+    def _type_find(self, event):
+        ch = event.char
+        if not ch or not ch.isprintable() or event.state & 0x4:
+            return None
+        now = time.monotonic()
+        self._find = (self._find if now - self._find_t < 1.0 else "") + ch.lower()
+        self._find_t = now
+        for i, r in enumerate(self.rows):
+            if r[0].lower().startswith(self._find):
+                self.listbox.selection_clear(0, "end")
+                self.listbox.selection_set(i)
+                self.listbox.activate(i)
+                self.listbox.see(i)
+                self._on_select()
+                break
+        return "break"
+
+    def _selected(self):
+        return [self.rows[i] for i in self.listbox.curselection() if i < len(self.rows)]
+
+    def _on_select(self):
+        sel = self._selected()
+        files = [r for r in sel if not r[1]]
+        if self.mode == "dir":
+            dirs = [r for r in sel if r[1]]
+            self.name_var.set(dirs[0][0] if dirs else "")
+        elif files:
+            if len(files) == 1:
+                self.name_var.set(files[0][0])
+            else:
+                self.name_var.set(" ".join(f'"{r[0]}"' for r in files))
+        self._confirm = None
+        if self.preview_lbl is not None:
+            if self._preview_job:
+                try:
+                    self.win.after_cancel(self._preview_job)
+                except Exception:
+                    pass
+            path = os.path.join(self.cwd, files[0][0]) if len(files) == 1 else None
+            self._preview_job = self.win.after(120, lambda: self._show_preview(path))
+
+    def _show_preview(self, path):
+        self._preview_job = None
+        if self.preview_lbl is None:
+            return
+        if not path:
+            self._preview_img = None
+            self.preview_lbl.config(image="", text="")
+            self.preview_info.config(text="")
+            return
+        try:
+            with Image.open(path) as im:
+                size = im.size
+                frames = getattr(im, "n_frames", 1)
+                im.seek(0)
+                th = im.convert("RGBA")
+            th.thumbnail((170, 130))
+            self._preview_img = ImageTk.PhotoImage(th)
+            self.preview_lbl.config(image=self._preview_img, text="", width=170, height=130)
+            info = f"{size[0]} × {size[1]}"
+            if frames > 1:
+                info += f"\nanimated, {frames} frames"
+            self.preview_info.config(text=info)
+        except Exception:
+            self._preview_img = None
+            self.preview_lbl.config(image="", text="No preview")
+            self.preview_info.config(text="")
+
+    def _say(self, text, err=False):
+        try:
+            self.status.config(text=text, fg=self.p["ERR"] if err else self.p["GRAY"])
+        except Exception:
+            pass
+
+    # --- finishing -----------------------------------------------------
+    def activate(self):
+        """Double-click / Enter in the list."""
+        sel = self._selected()
+        if len(sel) == 1 and sel[0][1]:
+            self.go(os.path.join(self.cwd, sel[0][0]))
+            return
+        if self.mode != "dir" and sel:
+            self.accept()
+
+    def _typed_names(self):
+        text = self.name_var.get().strip()
+        if not text:
+            return []
+        quoted = re.findall(r'"([^"]+)"', text)
+        return quoted if quoted else [text]
+
+    def accept(self):
+        if self.mode == "dir":
+            sel = [r for r in self._selected() if r[1]]
+            typed = self.name_var.get().strip()
+            if sel:
+                path = os.path.join(self.cwd, sel[0][0])
+            elif typed:
+                path = typed if os.path.isabs(typed) else os.path.join(self.cwd, typed)
+            else:
+                path = self.cwd
+            if not os.path.isdir(path):
+                self._say("That folder does not exist.", err=True)
+                return
+            self._finish(os.path.normpath(path))
+            return
+
+        names = self._typed_names()
+        if not names:
+            sel = self._selected()
+            if len(sel) == 1 and sel[0][1]:
+                self.go(os.path.join(self.cwd, sel[0][0]))
+            else:
+                self._say("Choose a file first." if self.mode == "open" else "Type a file name.",
+                          err=True)
+            return
+        paths = [n if os.path.isabs(os.path.expanduser(n)) else os.path.join(self.cwd, n)
+                 for n in names]
+        paths = [os.path.expanduser(x) for x in paths]
+        if len(paths) == 1 and os.path.isdir(paths[0]):
+            self.go(paths[0])
+            self.name_var.set("")
+            return
+        if self.mode == "save":
+            path = paths[0]
+            if self.defaultextension and not os.path.splitext(path)[1]:
+                path += self.defaultextension
+            if not os.path.isdir(os.path.dirname(path) or "."):
+                self._say("That folder does not exist.", err=True)
+                return
+            if os.path.exists(path) and self._confirm != path:
+                self._confirm = path
+                self._say(f"{os.path.basename(path)} already exists. Click SAVE again to replace it.",
+                          err=True)
+                return
+            self._finish(os.path.normpath(path))
+            return
+        missing = [x for x in paths if not os.path.isfile(x)]
+        if missing:
+            self._say(f"Not found: {os.path.basename(missing[0])}", err=True)
+            return
+        paths = [os.path.normpath(x) for x in paths]
+        self._finish(tuple(paths) if self.multiple else paths[0])
+
+    def _finish(self, result):
+        self.result = result
+        self._close()
+
+    def cancel(self):
+        self.result = () if self.multiple else ""
+        self._close()
+
+    def _close(self):
+        try:
+            self.win.grab_release()
+        except Exception:
+            pass
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+
+    def show(self):
+        """Wait until the window is closed (modal), then return the choice."""
+        def grab():
+            try:
+                if self.win.winfo_exists() and self.win.winfo_viewable():
+                    self.win.grab_set()
+                    self.listbox.focus_set()
+                elif self.win.winfo_exists():
+                    self.win.after(30, grab)
+            except Exception:
+                pass
+        self.win.after(30, grab)
+        try:
+            self.win.wait_window()
+        except Exception:
+            pass
+        return self.result
+
+
 class App:
     def __init__(self):
         set_taskbar_app_id()
@@ -7186,6 +7944,8 @@ class App:
         self._start_balance = int(settings.get("balance", 50))
         # XZN's own title bar instead of the system one (see _apply_frame)
         self._custom_frame = bool(settings.get("custom_frame", True))
+        # Last folder used per file window (add files, background, export ...)
+        self._dialog_dirs = dict(settings.get("dialog_dirs") or {})
         global BUTTON_STYLE
         BUTTON_STYLE = settings.get("button_style", "Classic")
         if BUTTON_STYLE not in BUTTON_STYLES:
@@ -7617,6 +8377,7 @@ class App:
                        else getattr(self, "_start_balance", 50),
             "resume": self._resume_state(),
             "cd": dict(getattr(self, "_cd_settings", {}) or {}),
+            "dialog_dirs": dict(getattr(self, "_dialog_dirs", {}) or {}),
         })
 
     def set_replaygain(self, en):
@@ -9413,14 +10174,57 @@ class App:
         msg = "Background removed." if had_bg else "No background set."
         self.status_left.config(text=msg, fg=self.palette["GRAY"])
 
+    # --- choosing files: XZN's own browser (system one with the system frame)
+    def ask_file(self, mode, key, title, filetypes=None, multiple=False, preview=False,
+                 defaultextension="", parent=None, initialdir=None):
+        """mode "open" / "save" / "dir". Returns a path, a tuple of paths
+        (multiple) or "" / () when cancelled, like tkinter's file dialogs.
+        key: which folder to start in next time (remembered per key)."""
+        dirs = getattr(self, "_dialog_dirs", None)
+        if dirs is None:
+            dirs = self._dialog_dirs = {}
+        start = initialdir or dirs.get(key)
+        if start and not os.path.isdir(start):
+            start = None
+        result = None
+        if getattr(self, "_custom_frame", False):
+            try:
+                result = FileBrowser(self, mode, title, filetypes, start, multiple,
+                                     defaultextension, preview=preview, parent=parent).show()
+            except Exception as e:
+                print(f"[XZN] XZN file browser failed, using the system one: {e}")
+                traceback.print_exc()
+                result = None
+        if result is None:
+            kw = {"title": title, "parent": parent or self.root}
+            if start:
+                kw["initialdir"] = start
+            if mode == "dir":
+                result = filedialog.askdirectory(**kw)
+            elif mode == "save":
+                result = filedialog.asksaveasfilename(defaultextension=defaultextension,
+                                                      filetypes=filetypes or [], **kw)
+            elif multiple:
+                result = filedialog.askopenfilenames(filetypes=filetypes or [], **kw)
+            else:
+                result = filedialog.askopenfilename(filetypes=filetypes or [], **kw)
+        first = result[0] if isinstance(result, (tuple, list)) and result else result
+        if first and isinstance(first, str):
+            dirs[key] = first if mode == "dir" else os.path.dirname(first)
+            try:
+                self._persist_settings()
+            except Exception:
+                _log_swallowed()
+        return result
+
     def choose_bg(self):
-        p = filedialog.askopenfilename(
-            title="Choose background image (static or animated GIF)",
+        p = self.ask_file(
+            "open", "background", "Choose background image",
             filetypes=[
                 ("Images / animations",
                  "*.png *.jpg *.jpeg *.bmp *.gif *.webp"),
                 ("All files", "*.*"),
-            ])
+            ], preview=True)
         if p:
             self._bg_path = p
             self._render_bg()
@@ -9586,8 +10390,8 @@ class App:
     def add_files_dialog(self):
         exts = " ".join(f"*{e}" for e in sorted(MEDIA_EXTS))
         pl_exts = " ".join(f"*{e}" for e in sorted(PLAYLIST_EXTS))
-        paths = filedialog.askopenfilenames(
-            title="Add media files or playlists",
+        paths = self.ask_file(
+            "open", "media", "Add files", multiple=True,
             filetypes=[
                 ("Media files", exts),
                 ("Playlists (M3U / PLS / XSPF)", pl_exts),
@@ -9627,7 +10431,7 @@ class App:
             self.status_left.config(text=msg, fg=self.palette["GRAY"])
 
     def add_folder_dialog(self):
-        d = filedialog.askdirectory(title="Add folder (scans for media)")
+        d = self.ask_file("dir", "media", "Add folder")
         if not d:
             return
         found = []
@@ -9792,8 +10596,8 @@ class App:
             self.status_left.config(text="Nothing to export — playlist is empty.",
                                     fg=self.palette["GRAY"])
             return
-        p = filedialog.asksaveasfilename(
-            title="Export playlist as M3U",
+        p = self.ask_file(
+            "save", "playlist", "Export playlist",
             defaultextension=".m3u",
             filetypes=[("M3U playlist", "*.m3u"), ("All files", "*.*")])
         if not p:
@@ -9809,8 +10613,8 @@ class App:
 
     def import_playlist(self):
         pl_exts = " ".join(f"*{e}" for e in sorted(PLAYLIST_EXTS))
-        paths = filedialog.askopenfilenames(
-            title="Import playlist(s)",
+        paths = self.ask_file(
+            "open", "playlist", "Import playlist", multiple=True,
             filetypes=[
                 ("Playlists (M3U / PLS / XSPF)", pl_exts),
                 ("All files", "*.*"),
