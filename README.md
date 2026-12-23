@@ -1,6 +1,6 @@
 # Xenon-Zones (XZN)
 
-Xenon-Zones (XZN) is a cross-platform media player for Windows, Linux and macOS. Built with a focus on low resource consumption and a clean user experience, it is ideal for laptops, VMs and minimal setups. XZN stands out with its customizable cyberpunk interface and animated backgrounds, and it plays and rips audio CDs without any additional software.
+Xenon-Zones (XZN) is a cross-platform media player for Windows, Linux and macOS. Built with a focus on low resource consumption and a clean user experience, it is ideal for laptops, VMs and minimal setups. XZN stands out with its customizable cyberpunk interface and animated backgrounds, it plays internet radio, and it plays and rips audio CDs without any additional software.
 
 ![XZN-Logo](Screenshots/XZN-Logo.png)
 
@@ -25,6 +25,15 @@ Xenon-Zones (XZN) is a cross-platform media player for Windows, Linux and macOS.
 - Resumes where you left off
 - 10-band graphic equalizer with presets and a spectrum analyzer
 - Video window with fullscreen controls
+- Files opened from the file manager (double-click / "Open with XZN") play right away
+  without being added to the playlist
+
+**Internet radio**
+- Listen to internet radio stations (MP3, AAC, Ogg, also .pls / .m3u station links), with the song
+  currently on air in the display
+- Add, edit and remove your own stations; a few SomaFM stations are included
+- Stations play outside the playlist, next / previous switch between them
+- Reconnects by itself if the connection drops
 
 **Audio CDs**
 - Play CDs directly, with artist and track titles from MusicBrainz
@@ -43,6 +52,8 @@ Xenon-Zones (XZN) is a cross-platform media player for Windows, Linux and macOS.
 **Interface**
 - Own title bars in the theme colors for the player and all its windows
   (Ctrl+Shift+T or right-click on the title bar switches back to the system title bar)
+- Own file browser in the same look for adding files, background images (with preview),
+  playlists and the rip folder; it remembers the last folder for each
 - Three button styles: Classic, Flat and Outline (in the color scheme window)
 - Mini player (click the XZN logo or press Ctrl+W)
 - Media key support
