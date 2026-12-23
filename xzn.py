@@ -1010,6 +1010,22 @@ class XToplevel(tk.Toplevel):
                 print(f"[XZN] Window frame (new window): {e}")
         # Runs once the code that opens the window has finished.
         self.after(0, self._xzn_reveal)
+        # A window without the system frame does not get the keyboard by
+        # itself (Windows): take it on every click, so typing into a text
+        # field (radio station, file name, tags ...) works.
+        self.bind("<ButtonPress>", self._xzn_take_focus, add="+")
+
+    def _xzn_take_focus(self, event=None):
+        if not OWN_FRAMES or IS_MAC:
+            return
+        try:
+            if self.focus_displayof() is None or self.focus_get() is None:
+                self.focus_force()
+            w = getattr(event, "widget", None)
+            if w is not None and _wclass(w) in ("Entry", "Text", "Spinbox"):
+                w.focus_force()
+        except Exception:
+            _log_swallowed()
 
     def withdraw(self):
         self._xzn_pending = False           # the window keeps itself hidden
@@ -1051,6 +1067,18 @@ class XToplevel(tk.Toplevel):
                 self.focus_force()          # frameless windows get no focus by themselves
         except Exception as e:
             print(f"[XZN] Showing window: {e}")
+
+
+def xzn_entry(parent, palette, textvariable=None, width=40):
+    """Text field in XZN's look (as in the tag editor): a sunken dark
+    field without a frame. Returns (outer_frame, entry)."""
+    p = palette
+    wrap = tk.Frame(parent, bg=p["SUNKEN"], bd=0, highlightthickness=0)
+    entry = tk.Entry(wrap, width=width, textvariable=textvariable,
+                     bg=p["SUNKEN"], fg=p["WHITE"], insertbackground=p["WHITE"],
+                     relief="flat", bd=0, highlightthickness=0, font=FONT_UI)
+    entry.pack(padx=6, pady=3, fill="x", expand=True)
+    return wrap, entry
 
 
 def _wclass(w):
@@ -7527,11 +7555,8 @@ class FileBrowser:
         self._small(top, "", self.back, "Back (Alt+Left)", icon="back").pack(side="left", padx=(6, 2), pady=6)
         self._small(top, "", self.up, "Up one folder (Backspace)", icon="up").pack(side="left", padx=2, pady=6)
         self.path_var = tk.StringVar()
-        self.path_entry = tk.Entry(top, textvariable=self.path_var, bg=self.list_bg, fg=p["WHITE"],
-                                   insertbackground=p["ACCENT"], relief="flat", bd=4,
-                                   highlightthickness=1, highlightbackground=p["ACCENT_LO"],
-                                   highlightcolor=p["ACCENT"], font=FONT_UI)
-        self.path_entry.pack(side="left", fill="x", expand=True, padx=(6, 6), pady=6)
+        pwrap, self.path_entry = xzn_entry(top, p, self.path_var)
+        pwrap.pack(side="left", fill="x", expand=True, padx=(6, 6), pady=6)
         self.path_entry.bind("<Return>", lambda e: self.go(self.path_var.get()))
         self.hidden_btn = self._small(top, "HIDDEN", self.toggle_hidden, "Show hidden files (Ctrl+H)")
         self.hidden_btn.pack(side="right", padx=(2, 6), pady=6)
@@ -7610,13 +7635,10 @@ class FileBrowser:
         r1 = tk.Frame(bot, bg=p["PANEL"])
         r1.pack(fill="x", padx=6, pady=(6, 3))
         tk.Label(r1, text="Folder:" if mode == "dir" else "File name:", bg=p["PANEL"],
-                 fg=p["GRAY"], font=FONT_UI, width=9, anchor="w").pack(side="left")
+                 fg=p["GRAY"], font=FONT_UI_B, width=9, anchor="w").pack(side="left")
         self.name_var = tk.StringVar(value=initialfile)
-        self.name_entry = tk.Entry(r1, textvariable=self.name_var, bg=self.list_bg, fg=p["WHITE"],
-                                   insertbackground=p["ACCENT"], relief="flat", bd=4,
-                                   highlightthickness=1, highlightbackground=p["ACCENT_LO"],
-                                   highlightcolor=p["ACCENT"], font=FONT_UI)
-        self.name_entry.pack(side="left", fill="x", expand=True, padx=(4, 6))
+        nwrap, self.name_entry = xzn_entry(r1, p, self.name_var)
+        nwrap.pack(side="left", fill="x", expand=True, padx=(4, 6))
         self.name_entry.bind("<Return>", lambda e: self.accept())
         if mode != "dir" and len(self.filetypes) > 1:
             self.type_var = tk.StringVar(value=self.filetypes[0][0])
@@ -8140,16 +8162,13 @@ class RadioWindow:
         # --- add / change a station (shown when needed) --------------------
         self.form = tk.Frame(frame, bg=p["PANEL"])
         self.name_var, self.url_var = tk.StringVar(), tk.StringVar()
-        for label, var in (("NAME", self.name_var), ("ADDRESS", self.url_var)):
+        for label, var in (("Name", self.name_var), ("Address", self.url_var)):
             r = tk.Frame(self.form, bg=p["PANEL"])
             r.pack(fill="x", pady=(6, 0))
-            tk.Label(r, text=label, font=FONT_UI_B, bg=p["PANEL"], fg=p["GRAY"],
-                     width=8, anchor="w").pack(side="left")
-            e = tk.Entry(r, textvariable=var, bg=list_bg, fg=p["WHITE"],
-                         insertbackground=p["ACCENT"], relief="flat", bd=4,
-                         highlightthickness=1, highlightbackground=p["ACCENT_LO"],
-                         highlightcolor=p["ACCENT"], font=FONT_UI)
-            e.pack(side="left", fill="x", expand=True)
+            tk.Label(r, text=label + ":", font=FONT_UI_B, bg=p["PANEL"], fg=p["GRAY"],
+                     width=8, anchor="w").pack(side="left", padx=(0, 8))
+            wrap, e = xzn_entry(r, p, var)
+            wrap.pack(side="left", fill="x", expand=True)
             e.bind("<Return>", lambda ev: self.save())
             e.bind("<Escape>", lambda ev: (self.hide_form(), "break")[1])
             if var is self.name_var:
@@ -8158,7 +8177,7 @@ class RadioWindow:
                 self.url_entry = e
         r = tk.Frame(self.form, bg=p["PANEL"])
         r.pack(fill="x", pady=(6, 0))
-        self.form_hint = tk.Label(r, text="Stream address (http / https) or a .pls / .m3u link",
+        self.form_hint = tk.Label(r, text="http(s) stream or a .pls / .m3u link",
                                   font=FONT_UI, bg=p["PANEL"], fg=p["GRAY"], anchor="w")
         self.form_hint.pack(side="left", fill="x", expand=True)
         app._mkbtn(r, "CANCEL", self.hide_form, w=7).pack(side="right")
@@ -8227,7 +8246,7 @@ class RadioWindow:
         self.name_var.set("")
         self.url_var.set("")
         self._show_form()
-        self.name_entry.focus_set()
+        self.name_entry.focus_force()
 
     def edit(self):
         i = self._selected()
@@ -8238,10 +8257,10 @@ class RadioWindow:
         self.name_var.set(st["name"])
         self.url_var.set(st["url"])
         self._show_form()
-        self.name_entry.focus_set()
+        self.name_entry.focus_force()
 
     def _show_form(self):
-        self.form_hint.config(text="Stream address (http / https) or a .pls / .m3u link",
+        self.form_hint.config(text="http(s) stream or a .pls / .m3u link",
                               fg=self.palette["GRAY"])
         if not self.form.winfo_ismapped():
             self.form.pack(fill="x", pady=(6, 0))
