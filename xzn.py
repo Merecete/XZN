@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Xenon-Zones (XZN) v1.2.0
+Xenon-Zones (XZN) v1.2.1
 ========================
 A lightweight media player in classic Winamp style.
 
@@ -229,7 +229,7 @@ threading.Thread(target=_load_scipy, name="xzn-scipy", daemon=True).start()
 
 
 APP_NAME = "Xenon-Zones"
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 SAMPLE_RATE = 44100
 VIDEO_W, VIDEO_H = 624, 351
 ANALYZER_BARS = 32
@@ -7938,6 +7938,7 @@ class App:
         self._pl_hidden = bool(settings.get("playlist_hidden", False))
         # A playing CD has its own track list (not the playlist); None = playlist
         self._cd_queue = None
+        self._queue_kind = None               # "cd" or "files" (opened from outside)
         self._cd_pos = -1
         # Volume and balance as they were when XZN was closed
         self._start_volume = int(settings.get("volume", 85))
@@ -10330,6 +10331,7 @@ class App:
         if not queue_:
             return
         self._cd_queue = queue_
+        self._queue_kind = "cd"
         self.current_index = -1               # nothing in the playlist is playing
         self._refresh_selection()
         self._play_cd_pos(start)
@@ -10341,7 +10343,9 @@ class App:
         self._resume_pos = 0.0
         path = self._cd_queue[i]
         self.player.open_file(path)
-        self.status_left.config(text=f"Opening {self._display_names.get(path, 'CD track')} …",
+        name = self._display_names.get(path) or (
+            "CD track" if getattr(self, "_queue_kind", "cd") == "cd" else os.path.basename(path))
+        self.status_left.config(text=f"Opening {name} …",
                                 fg=self.palette["GRAY"])
 
     def _active(self):
@@ -10456,33 +10460,44 @@ class App:
         return [p for p in expanded if is_media_file(p) and os.path.isfile(p)]
 
     def open_files(self, paths):
-        """Files opened from the file manager ("Open with XZN") or passed
-        on the command line: add what is new and play the first one right
-        away. Files already in the playlist are not added twice."""
+        """Files opened from the file manager (double-click, "Open with
+        XZN") or passed on the command line: they are played right away
+        but NOT added to the playlist, like a CD. Next / previous work
+        on them until something from the playlist is played again.
+        A single file that is already in the playlist plays from there."""
         files = self._expand_paths(paths)
         if not files:
             return
-        index = {os.path.normcase(p): i for i, p in enumerate(self.playlist)}
-        first = None
-        added = 0
-        for p in files:
-            i = index.get(os.path.normcase(p))
-            if i is None:
-                self.playlist.append(p)
-                self.listbox.insert("end", self._format_pl_line(p))
-                i = index[os.path.normcase(p)] = len(self.playlist) - 1
-                added += 1
-            if first is None:
-                first = i
-        self._update_pl_count()
-        if added:
-            self._persist_settings()
-            self._probe_durations_async(self.playlist)
-        self.play_index(first)
-        try:
-            self.listbox.see(first)
-        except Exception:
-            _log_swallowed()
+        if len(files) == 1:
+            index = {os.path.normcase(p): i for i, p in enumerate(self.playlist)}
+            i = index.get(os.path.normcase(files[0]))
+            if i is not None:
+                self.play_index(i)
+                try:
+                    self.listbox.see(i)
+                except Exception:
+                    _log_swallowed()
+                return
+        if getattr(self, "_queue_kind", None) != "files":
+            # keep "continue where I left off" pointing at the playlist
+            self._resume_before_files = self._resume_state()
+        self._cd_queue = list(files)
+        self._queue_kind = "files"
+        self.current_index = -1               # nothing in the playlist is playing
+        self._refresh_selection()
+        self._play_cd_pos(0)
+
+    def queue_files(self, paths):
+        """More files opened from outside while some already play (several
+        files opened at once): they join the list, the playlist stays."""
+        files = self._expand_paths(paths)
+        if not files:
+            return
+        if getattr(self, "_queue_kind", None) == "files" and self._cd_queue is not None:
+            known = {os.path.normcase(p) for p in self._cd_queue}
+            self._cd_queue.extend(p for p in files if os.path.normcase(p) not in known)
+        else:
+            self.open_files(files)
 
     def _bring_to_front(self):
         try:
@@ -10511,8 +10526,8 @@ class App:
                     now = time.monotonic()
                     if now - self._last_remote_open < 1.5:
                         # several files opened at once start one XZN each:
-                        # play the first, just add the rest
-                        self.add_paths(files)
+                        # play the first, queue the rest
+                        self.queue_files(files)
                     else:
                         self.open_files(files)
                     self._last_remote_open = now
@@ -10542,6 +10557,7 @@ class App:
         if not (0 <= i < len(self.playlist)):
             return
         self._cd_queue = None                 # back from the CD to the playlist
+        self._queue_kind = None
         self.current_index = i
         self._resume_pos = 0.0
         path = self.playlist[i]
@@ -10707,6 +10723,8 @@ class App:
     def _resume_state(self):
         """What to save so the next start can continue here."""
         p = self.player
+        if getattr(self, "_queue_kind", None) == "files" and self._cd_queue is not None:
+            return getattr(self, "_resume_before_files", None)   # files from outside: not kept
         if self._cd_queue is not None or is_cdda(p.current_path or ""):
             return None                       # a CD may be gone next time
         if p.state in ("playing", "paused") and p.current_path:
@@ -10973,6 +10991,9 @@ class App:
     def _marquee_text(self):
         base = self.player.title_text or "XZN — ready"
         if self._cd_queue is not None:
+            if getattr(self, "_queue_kind", "cd") == "files":
+                n = len(self._cd_queue)
+                return f"[{self._cd_pos + 1}/{n}] {base}" if n > 1 else base
             return f"[CD {self._cd_pos + 1}/{len(self._cd_queue)}] {base}"
         if 0 <= self.current_index < len(self.playlist) and len(self.playlist) > 1:
             base = f"[{self.current_index + 1}/{len(self.playlist)}] {base}"
@@ -11091,7 +11112,8 @@ class App:
         if i is not None:
             self._play_at(i)
         else:
-            end = "End of CD." if self._cd_queue is not None else "End of playlist."
+            kind = getattr(self, "_queue_kind", None) if self._cd_queue is not None else None
+            end = {"cd": "End of CD.", "files": "Done."}.get(kind, "End of playlist.")
             self.status_left.config(text=end, fg=self.palette["GRAY"])
 
     # --- Media keys ------------------------------------------------------

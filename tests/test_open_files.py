@@ -41,24 +41,43 @@ with mock.patch.object(xzn.Player, "start"):
     xzn.load_settings = lambda *a, **k: dict(_load(*a, **k), custom_frame=False)
     app = xzn.App()
 app.playlist[:] = [a]
-with mock.patch.object(app, "play_index") as pi, mock.patch.object(app, "_probe_durations_async"):
+with mock.patch.object(app.player, "open_file") as of, mock.patch.object(app, "play_index") as pi, \
+        mock.patch.object(app, "_persist_settings") as persist:
     app.open_files([b])
-    check(app.playlist == [a, b] and pi.call_args.args == (1,), "opened file is added and played at once")
+    check(app.playlist == [a] and of.call_args.args[0] == b and app._cd_queue == [b]
+          and app._queue_kind == "files" and app.current_index == -1,
+          "opened file plays at once and is NOT added to the playlist")
+    check(app._marquee_text() == (app.player.title_text or "XZN — ready"),
+          "one opened file: no [x/y] counter, no CD label")
     app.open_files([a])
-    check(app.playlist == [a, b] and pi.call_args.args == (0,), "file already in the playlist: played, not added twice")
+    check(app.playlist == [a] and pi.call_args.args == (0,), "file already in the playlist: played from there")
+    n = of.call_count
     app.open_files([os.path.join(d, "nope.mp3"), os.path.join(d, "x.txt")])
-    check(pi.call_count == 2, "missing or non-media files are ignored")
+    check(of.call_count == n and pi.call_count == 1, "missing or non-media files are ignored")
+    app.open_files([b, c])
+    check(app._cd_queue == [b, c] and app.playlist == [a] and of.call_args.args[0] == b,
+          "several opened files: played one after another, playlist untouched")
+    check(app._active() == ([b, c], 0) and app._marquee_text().startswith("[1/2]"),
+          "next / previous step through the opened files")
     srv2 = mock.MagicMock()
     app.attach_instance_server(srv2)
     srv2.take.return_value = [c]
     app._last_remote_open = 0.0
     with mock.patch.object(app, "_bring_to_front") as front:
         app._poll_instance_server()
-        check(front.called and pi.call_args.args == (2,), "file from a second start is played, window comes forward")
-        srv2.take.return_value = [os.path.join(d, "a.mp3")]
-        with mock.patch.object(app, "add_paths") as ap:
-            app._poll_instance_server()
-            check(ap.called and pi.call_count == 3, "several files opened at once: first plays, the rest are added")
+        check(front.called and of.call_args.args[0] == c and app._cd_queue == [c] and app.playlist == [a],
+              "file from a second start is played, window comes forward, playlist untouched")
+        srv2.take.return_value = [b]
+        n = of.call_count
+        app._poll_instance_server()
+        check(app._cd_queue == [c, b] and of.call_count == n and app.playlist == [a],
+              "several files opened at once: first plays, the rest wait their turn")
+    app._resume_before_files = {"path": a, "pos": 42.0}
+    check(app._resume_state() == {"path": a, "pos": 42.0},
+          "a file from outside does not replace the saved playlist position")
+    app.play_index(0)
+app._cd_queue = None
+app._queue_kind = None
 
 # ---------------------------------------------------------------- hide playlist keeps the width
 app._mini = False
