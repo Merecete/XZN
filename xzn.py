@@ -38,6 +38,7 @@ Released under the BSD 3-Clause License. See LICENSE.txt for details.
 import os
 import sys
 import fnmatch
+import io
 import json
 import time
 import queue
@@ -628,6 +629,7 @@ def load_settings():
         "resume": None,
         "cd": {},
         "dialog_dirs": {},
+        "radio_stations": [dict(s) for s in DEFAULT_STATIONS],
     }
     try:
         if os.path.isfile(SETTINGS_PATH):
@@ -687,6 +689,12 @@ def load_settings():
             cd = data.get("cd")
             if isinstance(cd, dict):
                 defaults["cd"] = cd
+            rs = data.get("radio_stations")
+            if isinstance(rs, list):
+                defaults["radio_stations"] = [
+                    {"name": s["name"], "url": s["url"]} for s in rs
+                    if isinstance(s, dict) and isinstance(s.get("name"), str)
+                    and is_stream_url(s.get("url"))]
             dd = data.get("dialog_dirs")
             if isinstance(dd, dict):
                 defaults["dialog_dirs"] = {k: v for k, v in dd.items()
@@ -722,6 +730,8 @@ def save_settings(state):
             "resume": state.get("resume"),
             "cd": dict(state.get("cd") or {}),
             "dialog_dirs": dict(state.get("dialog_dirs") or {}),
+            "radio_stations": list(state["radio_stations"]) if isinstance(state.get("radio_stations"), list)
+                              else [dict(s) for s in DEFAULT_STATIONS],
         }
         with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
@@ -1828,8 +1838,8 @@ class Player(threading.Thread):
         self.vbuf.clear()
 
     def seek(self, t):
-        if not self.current_path or self.state == "idle":
-            return
+        if not self.current_path or self.state == "idle" or self.duration <= 0:
+            return                              # live radio: nothing to seek
         self._pending_seek = max(0.0, min(t, max(0.0, self.duration - 0.25)))
 
     def set_volume(self, v):
@@ -2051,7 +2061,10 @@ class Player(threading.Thread):
     def _open_track(self, path):
         """Open a file and build its track context. Raises if the file
         can't be opened; returns None if it has no playable streams."""
-        cont, media_file = open_media(path)
+        if is_stream_url(path):
+            cont, media_file = open_stream(path, lambda t: self.events.put(("stream_title", t)))
+        else:
+            cont, media_file = open_media(path)
         try:
             self._enable_hw_threads(cont)
             vstream, astream = self._pick_streams(cont)
@@ -2059,9 +2072,17 @@ class Player(threading.Thread):
                 cont.close()
                 return None
             meta = self._collect_meta(cont, vstream, astream)
-            time_offset = self._detect_pts_offset(cont, vstream, astream)
+            if is_stream_url(path):
+                md = cont.metadata or {}
+                meta["live"] = True
+                meta["duration"] = 0.0
+                meta["station"] = getattr(media_file, "name", "") or md.get("icy-name", "")
+                meta["stream_title"] = getattr(media_file, "title", "") or md.get("StreamTitle", "")
+                time_offset = 0.0
+            else:
+                time_offset = self._detect_pts_offset(cont, vstream, astream)
             rg = None
-            if astream is not None and not is_cdda(path):
+            if astream is not None and not is_cdda(path) and not is_stream_url(path):
                 try:
                     rg = read_replaygain(path, cont.metadata,
                                          getattr(astream, "metadata", None))
@@ -5482,6 +5503,181 @@ def open_media(path):
     return av.open(path), None
 
 
+# --- Internet radio ----------------------------------------------------------
+# Stations XZN starts with (SomaFM: listener-supported, no ads). The user
+# can add, change and remove stations in the RADIO window.
+DEFAULT_STATIONS = [
+    {"name": "SomaFM: Groove Salad", "url": "http://ice1.somafm.com/groovesalad-128-mp3"},
+    {"name": "SomaFM: Vaporwaves", "url": "http://ice1.somafm.com/vaporwaves-128-mp3"},
+    {"name": "SomaFM: DEF CON Radio", "url": "http://ice1.somafm.com/defcon-128-mp3"},
+    {"name": "SomaFM: Space Station Soma", "url": "http://ice1.somafm.com/spacestation-128-mp3"},
+    {"name": "SomaFM: Drone Zone", "url": "http://ice1.somafm.com/dronezone-128-mp3"},
+    {"name": "SomaFM: Secret Agent", "url": "http://ice1.somafm.com/secretagent-128-mp3"},
+]
+
+_STREAM_FORMATS = {
+    "audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/mpeg3": "mp3",
+    "audio/aac": "aac", "audio/aacp": "aac", "audio/x-aac": "aac",
+    "audio/ogg": "ogg", "application/ogg": "ogg", "audio/opus": "ogg",
+    "audio/flac": "flac", "audio/x-flac": "flac",
+}
+_STATION_LIST_TYPES = ("audio/x-scpls", "audio/scpls", "application/pls+xml", "application/x-scpls",
+                       "audio/x-mpegurl", "audio/mpegurl", "application/x-mpegurl",
+                       "application/vnd.apple.mpegurl")
+
+
+def is_stream_url(path):
+    return isinstance(path, str) and path[:8].lower().startswith(("http://", "https://"))
+
+
+def stream_urls_in(text):
+    """Stream addresses in a station's .pls / .m3u file."""
+    urls = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        m = re.match(r"(?i)file\d+\s*=\s*(.+)", line)
+        if m:
+            line = m.group(1).strip()
+        if is_stream_url(line) and line not in urls:
+            urls.append(line)
+    return urls
+
+
+class RadioStream(io.RawIOBase):
+    """An internet radio stream as a file for PyAV. Reads the station
+    itself so it can take the song titles out of the stream (ICY
+    metadata, used by nearly every station) and report each new one.
+    Station links to .pls / .m3u files are followed."""
+
+    def __init__(self, url, on_title=None, timeout=12):
+        super().__init__()
+        self.on_title = on_title
+        self.title = ""
+        self.name = ""
+        self.fmt = None
+        self.hls_url = None          # HLS (.m3u8): FFmpeg plays it itself
+        self.resp = None
+        self.metaint = 0
+        self.left = 0
+        self._open(url, timeout, 0)
+
+    def _open(self, url, timeout, depth):
+        import urllib.request
+        import urllib.parse
+        req = urllib.request.Request(url, headers={
+            "Icy-MetaData": "1", "User-Agent": f"XZN/{VERSION}", "Accept": "*/*"})
+        ctx = _ssl_context() if url.lower().startswith("https") else None
+        resp = urllib.request.urlopen(req, timeout=timeout, context=ctx)
+        ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        path = urllib.parse.urlparse(resp.geturl()).path.lower()
+        if ctype in _STATION_LIST_TYPES or path.endswith((".pls", ".m3u", ".m3u8")):
+            try:
+                body = resp.read(65536).decode("utf-8", "replace")
+            finally:
+                resp.close()
+            if "#EXT-X-" in body:
+                self.hls_url = resp.geturl()
+                return
+            urls = stream_urls_in(body)
+            if not urls or depth >= 3:
+                raise IOError("the station's playlist holds no stream address")
+            last = None
+            for u in urls[:3]:
+                try:
+                    return self._open(u, timeout, depth + 1)
+                except Exception as e:
+                    last = e
+            raise last
+        self.resp = resp
+        try:
+            self.metaint = int(resp.headers.get("icy-metaint") or 0)
+        except ValueError:
+            self.metaint = 0
+        self.left = self.metaint
+        self.name = (resp.headers.get("icy-name") or "").strip()
+        self.fmt = _STREAM_FORMATS.get(ctype)
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return False
+
+    def _read_exact(self, n):
+        buf = b""
+        while len(buf) < n:
+            chunk = self.resp.read(n - len(buf))
+            if not chunk:
+                break
+            buf += chunk
+        return buf
+
+    def _read_title(self):
+        size = self._read_exact(1)
+        if not size or not size[0]:
+            return
+        raw = self._read_exact(size[0] * 16).rstrip(b"\0")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw.decode("latin-1", "replace")
+        m = re.search(r"StreamTitle='(.*?)';", text, re.S)
+        if m:
+            title = m.group(1).strip()
+            if title != self.title:
+                self.title = title
+                if self.on_title is not None:
+                    try:
+                        self.on_title(title)
+                    except Exception:
+                        _log_swallowed()
+
+    def readinto(self, b):
+        if self.resp is None:
+            return 0
+        try:
+            n = len(b)
+            if self.metaint:
+                if self.left <= 0:
+                    self._read_title()
+                    self.left = self.metaint
+                n = min(n, self.left)
+            data = self.resp.read1(n) if hasattr(self.resp, "read1") else self.resp.read(n)
+        except Exception as e:
+            print(f"[XZN] Radio: connection lost ({e})")
+            return 0
+        if self.metaint:
+            self.left -= len(data)
+        b[:len(data)] = data
+        return len(data)
+
+    def close(self):
+        try:
+            if self.resp is not None:
+                self.resp.close()
+        except Exception:
+            pass
+        self.resp = None
+        super().close()
+
+
+def open_stream(url, on_title=None):
+    """Open an internet radio station. Returns (container, stream_or_None)."""
+    import http.client
+    try:
+        rs = RadioStream(url, on_title)
+    except http.client.BadStatusLine:
+        # very old SHOUTcast servers answer "ICY 200 OK": FFmpeg knows them
+        return av.open(url, timeout=12), None
+    if rs.hls_url:
+        return av.open(rs.hls_url, timeout=12), None
+    try:
+        return av.open(rs, format=rs.fmt), rs
+    except Exception:
+        rs.close()
+        raise
+
+
 # --- Encoding --------------------------------------------------------------
 def cd_encoders():
     """Formats that can be written on this system."""
@@ -7886,6 +8082,230 @@ class FileBrowser:
         return self.result
 
 
+class RadioWindow:
+    """Internet radio: a list of stations to play, add, change and
+    remove. Stations play outside the playlist (like a CD); next /
+    previous switch between them. Opened with the RADIO button."""
+
+    def __init__(self, master, app):
+        self.app = app
+        p = self.palette = app.palette
+        self.win = XToplevel(master)
+        self.win.title("Radio – XZN")
+        self.win.configure(bg=p["PANEL"])
+        self.win.resizable(True, True)
+        self.win.minsize(360, 300)
+        self.win.transient(master)
+        apply_window_icon(self.win)
+        try:
+            app._attach_macos_menu(self.win)
+        except Exception:
+            _log_swallowed()
+        self._editing = None              # index being changed, -1 = new station
+
+        frame = tk.Frame(self.win, bg=p["PANEL"], padx=12, pady=10)
+        frame.pack(fill="both", expand=True)
+
+        # --- what is on now ----------------------------------------------
+        self.station_lbl = tk.Label(frame, text="", font=FONT_UI_B, width=1,
+                                    bg=p["PANEL"], fg=p["ACCENT"], anchor="w")
+        self.station_lbl.pack(fill="x")
+        self.song_lbl = tk.Label(frame, text="", font=FONT_UI, width=1,
+                                 bg=p["PANEL"], fg=p["WHITE"], anchor="w")
+        self.song_lbl.pack(fill="x", pady=(0, 6))
+
+        # --- station list --------------------------------------------------
+        lrow = tk.Frame(frame, bg=p["SUNKEN"])
+        lrow.pack(fill="both", expand=True)
+        list_bg = darken(p["BG"], 0.65) if luminance(p["BG"]) < 0.5 else "#ffffff"
+        self.listbox = tk.Listbox(lrow, height=10, width=44, selectmode="browse", bd=0,
+                                  highlightthickness=0, exportselection=False,
+                                  bg=list_bg, fg=p["WHITE"], font=("Courier New", 9),
+                                  selectbackground=mix(p["PANEL"], p["ACCENT"], 0.35),
+                                  selectforeground=p["WHITE"], activestyle="none")
+        self.listbox.pack(fill="both", expand=True, padx=1, pady=1)
+        self.listbox.bind("<Double-Button-1>", lambda e: self.play())
+        self.listbox.bind("<Return>", lambda e: self.play())
+        self.listbox.bind("<Delete>", lambda e: self.remove())
+
+        # --- buttons -------------------------------------------------------
+        brow = tk.Frame(frame, bg=p["PANEL"])
+        brow.pack(fill="x", pady=(8, 0))
+        app._mkbtn(brow, "PLAY", self.play, w=6).pack(side="left")
+        app._mkbtn(brow, "STOP", app.stop_play, w=6).pack(side="left", padx=(4, 0))
+        app._mkbtn(brow, "REMOVE", self.remove, w=8).pack(side="right")
+        app._mkbtn(brow, "EDIT", self.edit, w=6).pack(side="right", padx=(0, 4))
+        app._mkbtn(brow, "ADD", self.add, w=5).pack(side="right", padx=(0, 4))
+
+        # --- add / change a station (shown when needed) --------------------
+        self.form = tk.Frame(frame, bg=p["PANEL"])
+        self.name_var, self.url_var = tk.StringVar(), tk.StringVar()
+        for label, var in (("NAME", self.name_var), ("ADDRESS", self.url_var)):
+            r = tk.Frame(self.form, bg=p["PANEL"])
+            r.pack(fill="x", pady=(6, 0))
+            tk.Label(r, text=label, font=FONT_UI_B, bg=p["PANEL"], fg=p["GRAY"],
+                     width=8, anchor="w").pack(side="left")
+            e = tk.Entry(r, textvariable=var, bg=list_bg, fg=p["WHITE"],
+                         insertbackground=p["ACCENT"], relief="flat", bd=4,
+                         highlightthickness=1, highlightbackground=p["ACCENT_LO"],
+                         highlightcolor=p["ACCENT"], font=FONT_UI)
+            e.pack(side="left", fill="x", expand=True)
+            e.bind("<Return>", lambda ev: self.save())
+            e.bind("<Escape>", lambda ev: (self.hide_form(), "break")[1])
+            if var is self.name_var:
+                self.name_entry = e
+            else:
+                self.url_entry = e
+        r = tk.Frame(self.form, bg=p["PANEL"])
+        r.pack(fill="x", pady=(6, 0))
+        self.form_hint = tk.Label(r, text="Stream address (http / https) or a .pls / .m3u link",
+                                  font=FONT_UI, bg=p["PANEL"], fg=p["GRAY"], anchor="w")
+        self.form_hint.pack(side="left", fill="x", expand=True)
+        app._mkbtn(r, "CANCEL", self.hide_form, w=7).pack(side="right")
+        app._mkbtn(r, "SAVE", self.save, w=5).pack(side="right", padx=(0, 4))
+
+        self.win.bind("<Escape>", lambda e: self.close())
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+        self.refresh()
+        self.sync_now()
+
+        self.win.update_idletasks()
+        w, h = self.win.winfo_reqwidth(), self.win.winfo_reqheight()
+        mx = master.winfo_rootx() + master.winfo_width() // 2
+        my = master.winfo_rooty() + master.winfo_height() // 2
+        self.win.geometry(f"+{max(0, mx - w // 2)}+{max(0, my - h // 2)}")
+
+    # --- list --------------------------------------------------------------
+    def refresh(self):
+        lb = self.listbox
+        keep = lb.curselection()
+        lb.delete(0, "end")
+        playing = self.app.radio_playing_index()
+        for i, st in enumerate(self.app._radio_stations):
+            mark = "▶ " if i == playing else "  "
+            lb.insert("end", mark + st["name"])
+            if i == playing:
+                lb.itemconfig(i, fg=self.palette["ACCENT"])
+        if keep and keep[0] < lb.size():
+            lb.selection_set(keep[0])
+        elif playing >= 0:
+            lb.selection_set(playing)
+            lb.see(playing)
+
+    def sync_now(self):
+        """Show the station on air and its current song."""
+        app = self.app
+        i = app.radio_playing_index()
+        if i < 0:
+            self.station_lbl.config(text="INTERNET RADIO")
+            self.song_lbl.config(text="Double-click a station to listen.", fg=self.palette["GRAY"])
+        else:
+            self.station_lbl.config(text=app._radio_stations[i]["name"])
+            if app._radio_title:
+                song = app._radio_title
+            elif getattr(app, "_radio_connecting", False):
+                song = "Connecting …"
+            else:
+                song = "Stopped" if app.player.state == "idle" else ""
+            self.song_lbl.config(text=song, fg=self.palette["WHITE"])
+        self.refresh()
+
+    def _selected(self):
+        sel = self.listbox.curselection()
+        return sel[0] if sel else -1
+
+    # --- actions -----------------------------------------------------------
+    def play(self):
+        i = self._selected()
+        if i < 0 and self.app._radio_stations:
+            i = 0
+        if i >= 0:
+            self.app.play_radio(i)
+
+    def add(self):
+        self._editing = -1
+        self.name_var.set("")
+        self.url_var.set("")
+        self._show_form()
+        self.name_entry.focus_set()
+
+    def edit(self):
+        i = self._selected()
+        if i < 0:
+            return
+        st = self.app._radio_stations[i]
+        self._editing = i
+        self.name_var.set(st["name"])
+        self.url_var.set(st["url"])
+        self._show_form()
+        self.name_entry.focus_set()
+
+    def _show_form(self):
+        self.form_hint.config(text="Stream address (http / https) or a .pls / .m3u link",
+                              fg=self.palette["GRAY"])
+        if not self.form.winfo_ismapped():
+            self.form.pack(fill="x", pady=(6, 0))
+
+    def hide_form(self):
+        self._editing = None
+        self.form.pack_forget()
+
+    def save(self):
+        url = self.url_var.get().strip()
+        name = self.name_var.get().strip()
+        if not is_stream_url(url):
+            self.form_hint.config(text="The address has to start with http:// or https://",
+                                  fg=self.palette["ERR"])
+            self.url_entry.focus_set()
+            return
+        if not name:
+            import urllib.parse
+            name = urllib.parse.urlparse(url).netloc or url
+        stations = self.app._radio_stations
+        if self._editing is None or self._editing < 0:
+            stations.append({"name": name, "url": url})
+            i = len(stations) - 1
+        else:
+            i = self._editing
+            stations[i] = {"name": name, "url": url}
+        self.hide_form()
+        self.app.radio_stations_changed()
+        self.listbox.selection_clear(0, "end")
+        self.listbox.selection_set(i)
+        self.listbox.see(i)
+
+    def remove(self):
+        i = self._selected()
+        if i < 0:
+            return
+        if i == self.app.radio_playing_index():
+            self.app.stop_play()
+        del self.app._radio_stations[i]
+        self.hide_form()
+        self.app.radio_stations_changed()
+        if self.listbox.size():
+            self.listbox.selection_set(min(i, self.listbox.size() - 1))
+
+    def is_alive(self):
+        try:
+            return bool(self.win.winfo_exists())
+        except Exception:
+            return False
+
+    def close(self):
+        try:
+            if self.win in self.app._extra_alpha_windows:
+                self.app._extra_alpha_windows.remove(self.win)
+        except Exception:
+            _log_swallowed()
+        try:
+            self.win.destroy()
+        except Exception:
+            _log_swallowed()
+        if self.app._radio_win is self:
+            self.app._radio_win = None
+
+
 class App:
     def __init__(self):
         set_taskbar_app_id()
@@ -7947,6 +8367,12 @@ class App:
         self._custom_frame = bool(settings.get("custom_frame", True))
         # Last folder used per file window (add files, background, export ...)
         self._dialog_dirs = dict(settings.get("dialog_dirs") or {})
+        # Internet radio: the user's stations, the RADIO window, the song on air
+        self._radio_stations = [dict(s) for s in settings.get("radio_stations", DEFAULT_STATIONS)]
+        self._radio_win = None
+        self._radio_title = ""
+        self._radio_connecting = False
+        self._radio_retry = 0
         global BUTTON_STYLE
         BUTTON_STYLE = settings.get("button_style", "Classic")
         if BUTTON_STYLE not in BUTTON_STYLES:
@@ -8379,6 +8805,7 @@ class App:
             "resume": self._resume_state(),
             "cd": dict(getattr(self, "_cd_settings", {}) or {}),
             "dialog_dirs": dict(getattr(self, "_dialog_dirs", {}) or {}),
+            "radio_stations": list(getattr(self, "_radio_stations", DEFAULT_STATIONS)),
         })
 
     def set_replaygain(self, en):
@@ -8588,7 +9015,7 @@ class App:
         try:
             # windows that keep the colors for later drawing (progress bar,
             # status text, ...) get the new palette too
-            for name in ("_cd_win", "_eq_win", "_video_win", "_tag_win", "_help_win"):
+            for name in ("_cd_win", "_eq_win", "_video_win", "_tag_win", "_help_win", "_radio_win"):
                 obj = getattr(self, name, None)
                 if obj is not None and hasattr(obj, "palette") and hasattr(obj, "win"):
                     obj.palette = self.palette
@@ -8922,6 +9349,8 @@ class App:
                     tip="Video window  (F: fullscreen)").pack(side="right", padx=(0, 6))
         self._mkbtn(brow, "CD", self.show_cd, w=3,
                     tip="Play or rip an audio CD").pack(side="right", padx=(0, 2))
+        self._mkbtn(brow, "RADIO", self.show_radio, w=6,
+                    tip="Internet radio").pack(side="right", padx=(0, 2))
 
         self.seek = tk.Scale(self._main_frame, from_=0, to=1000, orient="horizontal",
                              length=120, command=self._on_seek_cmd, bg=p["PANEL"],
@@ -10336,12 +10765,119 @@ class App:
         self._refresh_selection()
         self._play_cd_pos(start)
 
+    # --- Internet radio -------------------------------------------------
+    def show_radio(self):
+        """RADIO button: open the radio window, or close it if it is open."""
+        w = self._radio_win
+        if w is not None and w.is_alive():
+            w.close()
+            return
+        self._radio_win = RadioWindow(self.root, self)
+        self._own_frame(self._radio_win.win, "RADIO", resizable=True)
+        self._apply_alpha_to_windows()
+
+    def play_radio(self, i):
+        """Play station i. Stations play outside the playlist; next and
+        previous switch between them."""
+        st = self._radio_stations
+        if not (0 <= i < len(st)):
+            return
+        if getattr(self, "_queue_kind", None) not in ("files", "radio"):
+            self._resume_before_files = self._resume_state()
+        for s in st:
+            self._display_names[s["url"]] = s["name"]
+        self._cd_queue = [s["url"] for s in st]
+        self._queue_kind = "radio"
+        self.current_index = -1               # nothing in the playlist is playing
+        self._refresh_selection()
+        self._radio_retry = 0
+        self._play_cd_pos(i)
+
+    def radio_playing_index(self):
+        if getattr(self, "_queue_kind", None) == "radio" and self._cd_queue is not None:
+            return self._cd_pos
+        return -1
+
+    def radio_stations_changed(self):
+        """Stations added / changed / removed in the RADIO window."""
+        if self.radio_playing_index() >= 0:
+            cur = self._cd_queue[self._cd_pos] if 0 <= self._cd_pos < len(self._cd_queue) else None
+            self._cd_queue = [s["url"] for s in self._radio_stations]
+            for s in self._radio_stations:
+                self._display_names[s["url"]] = s["name"]
+            self._cd_pos = self._cd_queue.index(cur) if cur in self._cd_queue else -1
+            if self._cd_pos < 0:
+                self._cd_queue = None
+                self._queue_kind = None
+        self._persist_settings()
+        self._radio_sync()
+
+    def _radio_sync(self):
+        w = getattr(self, "_radio_win", None)
+        if w is not None and w.is_alive():
+            try:
+                w.sync_now()
+            except Exception:
+                _log_swallowed()
+
+    def _station_name(self):
+        return self._display_names.get(self.player.current_path or "") or "Radio"
+
+    def _on_live_meta(self, m):
+        """A station is on air."""
+        self._radio_retry = 0
+        self._radio_connecting = False
+        self.dur_lbl.config(text="LIVE")
+        if self._queue_kind != "radio" and m.get("station"):
+            self._display_names[self.player.current_path] = m["station"]
+        self._on_stream_title(m.get("stream_title") or "")
+        parts = ["LIVE", m.get("format") or "stream"]
+        a = m.get("audio")
+        if a:
+            parts.append(f"{a[0]} {a[1]/1000:.1f}kHz")
+        self.status_left.config(text=" · ".join(parts), fg=self.palette["GRAY"])
+
+    def _on_stream_title(self, title):
+        """The station sent the song now playing."""
+        self._radio_title = title or ""
+        station = self._station_name()
+        self.player.title_text = f"{station} — {title}" if title else station
+        self._media_update(title=title or station, artist=station if title else "")
+        self._radio_sync()
+
+    def _on_radio_error(self, msg):
+        text = str(msg).replace("Could not open file:\n", "").strip()
+        self.status_left.config(text=f"Station not reachable: {text}", fg=self.palette["ERR"])
+        self._radio_title = ""
+        self._radio_connecting = False
+        self._radio_sync()
+
+    def _radio_reconnect(self):
+        """The stream stopped by itself (connection lost): try again."""
+        if self._radio_retry >= 5:
+            self.status_left.config(text="Station lost. Press ▶ to try again.",
+                                    fg=self.palette["ERR"])
+            return
+        self._radio_retry += 1
+        pos = self._cd_pos
+        self.status_left.config(text=f"Connection lost, reconnecting ({self._radio_retry}/5) …",
+                                fg=self.palette["GRAY"])
+
+        def again():
+            if self._queue_kind == "radio" and self._cd_pos == pos and self.player.state == "idle":
+                self._play_cd_pos(pos)
+        self.root.after(2000 * self._radio_retry, again)
+
     def _play_cd_pos(self, i):
         if self._cd_queue is None or not (0 <= i < len(self._cd_queue)):
             return
         self._cd_pos = i
         self._resume_pos = 0.0
         path = self._cd_queue[i]
+        if getattr(self, "_queue_kind", None) == "radio":
+            self._radio_title = ""
+            self._radio_connecting = True
+            self.root.after(0, self._radio_sync)
         self.player.open_file(path)
         name = self._display_names.get(path) or (
             "CD track" if getattr(self, "_queue_kind", "cd") == "cd" else os.path.basename(path))
@@ -10661,7 +11197,9 @@ class App:
     # --- Playback control ------------------------------------------------
     def toggle_play(self):
         p = self.player
-        if p.state == "playing":
+        if p.state == "playing" and self._queue_kind == "radio":
+            self.stop_play()                  # live radio: play again = back to live
+        elif p.state == "playing":
             p.pause()
         elif p.state == "paused":
             p.resume()
@@ -10672,6 +11210,10 @@ class App:
 
     def stop_play(self):
         self.player.stop()
+        self._radio_connecting = False
+        self._radio_title = ""
+        if getattr(self, "_radio_win", None) is not None:
+            self.root.after(50, self._radio_sync)
         self.state_lbl.config(text="■")
         self._set_icon(self.btn_play, "play")
         self.cur_lbl.config(text="00:00")
@@ -10691,6 +11233,8 @@ class App:
         switch is reported back through the "advanced" event.
         """
         try:
+            if getattr(self, "_queue_kind", None) == "radio":
+                return None                   # a station never runs into the next one
             tracks, cur = self._active()
             if not tracks:
                 return None
@@ -10723,7 +11267,7 @@ class App:
     def _resume_state(self):
         """What to save so the next start can continue here."""
         p = self.player
-        if getattr(self, "_queue_kind", None) == "files" and self._cd_queue is not None:
+        if getattr(self, "_queue_kind", None) in ("files", "radio") and self._cd_queue is not None:
             return getattr(self, "_resume_before_files", None)   # files from outside: not kept
         if self._cd_queue is not None or is_cdda(p.current_path or ""):
             return None                       # a CD may be gone next time
@@ -10779,13 +11323,25 @@ class App:
     def _prev_index(self):
         return self._step_index(len(self.playlist), self.current_index, -1)
 
+    def _radio_step(self, step):
+        """Radio: next / previous station, round and round."""
+        n = len(self._cd_queue or [])
+        if n:
+            self._play_at((max(self._cd_pos, 0) + step) % n if self._cd_pos >= 0 else 0)
+
     def next_track(self):
+        if self.radio_playing_index() >= 0:
+            self._radio_step(1)
+            return
         tracks, cur = self._active()
         i = self._step_index(len(tracks), cur, 1)
         if i is not None:
             self._play_at(i)
 
     def prev_track(self):
+        if self.radio_playing_index() >= 0:
+            self._radio_step(-1)
+            return
         p = self.player
         if p.position() > 4 and p.current_path:
             p.seek(0)
@@ -10983,14 +11539,21 @@ class App:
                     self._on_advanced(payload)
                 elif kind == "mediakey":
                     self._on_media_key(payload)
+                elif kind == "stream_title":
+                    self._on_stream_title(payload)
                 elif kind == "error":
-                    self.status_left.config(text=f"Error: {payload}", fg=self.palette["ERR"])
+                    if self._queue_kind == "radio":
+                        self._on_radio_error(payload)
+                    else:
+                        self.status_left.config(text=f"Error: {payload}", fg=self.palette["ERR"])
         except queue.Empty:
             pass
 
     def _marquee_text(self):
         base = self.player.title_text or "XZN — ready"
         if self._cd_queue is not None:
+            if getattr(self, "_queue_kind", "cd") == "radio":
+                return f"[RADIO] {base}"
             if getattr(self, "_queue_kind", "cd") == "files":
                 n = len(self._cd_queue)
                 return f"[{self._cd_pos + 1}/{n}] {base}" if n > 1 else base
@@ -11045,6 +11608,11 @@ class App:
             ch = "stereo" if a[2] == 2 else f"{a[2]}ch"
             parts.append(f"{a[0]} {a[1]/1000:.1f}kHz {ch}")
         self.status_left.config(text=" · ".join(parts), fg=p["GRAY"])
+
+        if m.get("live"):
+            self._on_live_meta(m)
+        else:
+            self._radio_sync()                # back from the radio: window shows it
 
         if v is not None and self._video_win is not None:
             if not self._video_win.is_alive():
@@ -11104,6 +11672,9 @@ class App:
                 _log_swallowed()
 
     def _on_ended(self):
+        if self._queue_kind == "radio" and self._cd_queue is not None:
+            self._radio_reconnect()
+            return
         tracks, cur = self._active()
         if self.repeat_mode == 1 and cur >= 0:
             self._play_at(cur)
