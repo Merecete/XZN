@@ -1019,13 +1019,35 @@ class XToplevel(tk.Toplevel):
         if not OWN_FRAMES or IS_MAC:
             return
         try:
-            if self.focus_displayof() is None or self.focus_get() is None:
-                self.focus_force()
             w = getattr(event, "widget", None)
-            if w is not None and _wclass(w) in ("Entry", "Text", "Spinbox"):
-                w.focus_force()
+            typing = w is not None and _wclass(w) in ("Entry", "Text", "Spinbox")
+            if typing or self.focus_get() is None:
+                self.focus_force()          # this window becomes the active one
+            if typing:
+                w.focus_set()               # and the clicked field gets the keys
         except Exception:
             _log_swallowed()
+
+    def _xzn_win_fix(self):
+        """Windows: frameless, but a normal window owned by its XZN window."""
+        if not (IS_WINDOWS and OWN_FRAMES):
+            return
+        try:
+            if self.winfo_exists() and self.overrideredirect():
+                self.update_idletasks()
+                _win_owned_window(self, self.master.winfo_toplevel() if self.master else None)
+        except Exception as e:
+            print(f"[XZN] Window owner: {e}")
+
+    def overrideredirect(self, flag=None):
+        result = tk.Toplevel.wm_overrideredirect(self, flag)
+        # Tk builds a new window when this changes on a shown window
+        # (video fullscreen and back): make it a normal one again.
+        if flag and IS_WINDOWS and not getattr(self, "_xzn_pending", True):
+            self.after(30, self._xzn_win_fix)
+        return result
+
+    wm_overrideredirect = overrideredirect
 
     def withdraw(self):
         self._xzn_pending = False           # the window keeps itself hidden
@@ -1063,6 +1085,7 @@ class XToplevel(tk.Toplevel):
                 tk.Toplevel.geometry(self, f"+{max(0, x - dw // 2)}+{max(0, y - dh // 2)}")
             tk.Toplevel.deiconify(self)
             if OWN_FRAMES and IS_WINDOWS:
+                self._xzn_win_fix()
                 self.lift()
                 self.focus_force()          # frameless windows get no focus by themselves
         except Exception as e:
@@ -7222,6 +7245,35 @@ def _win_make_app_window(root):
     # the taskbar only notices the change when the window is shown again
     user32.ShowWindow(hwnd, 0)       # SW_HIDE
     user32.ShowWindow(hwnd, 5)       # SW_SHOW
+
+
+def _win_owned_window(win, owner):
+    """Windows: a window without the system frame is made a tool window
+    hanging on the desktop by Tk. Windows then hands it the keyboard
+    only by chance (typing, Ctrl+C / Ctrl+V fail). Make it a normal
+    window owned by the XZN window it belongs to: it takes the keyboard
+    like any window, stays above its owner, minimizes with it and still
+    gets no taskbar button of its own."""
+    import ctypes
+    user32 = ctypes.windll.user32
+    GWL_EXSTYLE, GWLP_HWNDPARENT, WS_EX_TOOLWINDOW = -20, -8, 0x00000080
+    hwnd = _win_hwnd(win)
+    owner_hwnd = _win_hwnd(owner) if owner is not None else 0
+    if not hwnd:
+        return False
+    get = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+    put = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+    get.restype = put.restype = ctypes.c_ssize_t
+    get.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    put.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+    if owner_hwnd:
+        put(hwnd, GWLP_HWNDPARENT, owner_hwnd)
+    style = get(hwnd, GWL_EXSTYLE)
+    if style & WS_EX_TOOLWINDOW:
+        put(hwnd, GWL_EXSTYLE, style & ~WS_EX_TOOLWINDOW)
+    # SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+    user32.SetWindowPos(ctypes.c_void_p(hwnd), None, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)
+    return True
 
 
 def _win_frame_look(root, border_color):

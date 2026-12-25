@@ -27,6 +27,20 @@ r = xzn._entry_paste(mock.MagicMock(widget=e))
 check(r == "break" and e.insert.call_args.args == ("insert", "http://b.fm/s"),
       "pasting puts in the cleaned text only (Tk's own paste is skipped)")
 
+# Windows: frameless windows become normal windows owned by XZN (keyboard!)
+import ctypes
+calls = {}
+user32 = mock.MagicMock()
+user32.GetWindowLongPtrW.return_value = 0x80 | 0x100          # tool window + something else
+user32.SetWindowLongPtrW.side_effect = lambda h, idx, v: calls.setdefault(idx, (h, v))
+fake_windll = mock.MagicMock(user32=user32)
+with mock.patch.object(ctypes, "windll", fake_windll, create=True), \
+        mock.patch.object(xzn, "_win_hwnd", side_effect=lambda w: {"tool": 111, "main": 222}[w]):
+    xzn._win_owned_window("tool", "main")
+check(calls.get(-8) == (111, 222), "Windows: the window gets the XZN window as its owner (no taskbar button)")
+check(calls.get(-20) == (111, 0x100), "Windows: no longer a tool window, so it takes the keyboard")
+check(user32.SetWindowPos.called, "Windows: the change is applied right away")
+
 # song titles are taken out of the stream, the sound stays clean
 audio = bytes(range(256)) * 4                      # 1024 bytes of "audio"
 def block(title):
