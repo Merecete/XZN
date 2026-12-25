@@ -17,6 +17,16 @@ m3u = "#EXTM3U\n#EXTINF:-1,Station\nhttp://c.example/stream\n\nnot a url\n"
 check(xzn.stream_urls_in(pls) == ["http://a.example/live", "https://b.example/live"]
       and xzn.stream_urls_in(m3u) == ["http://c.example/stream"], "station links (.pls / .m3u) are followed")
 
+check(xzn.clean_pasted("  http://a.fm/live\r\n") == "http://a.fm/live"
+      and xzn.clean_pasted("My\tStation\n Name ") == "My Station Name" and xzn.clean_pasted(None) == "",
+      "pasted text loses line breaks and stray spaces (one-line fields)")
+e = mock.MagicMock()
+e.clipboard_get.return_value = "http://b.fm/s\r\n"
+e.selection_present.return_value = False
+r = xzn._entry_paste(mock.MagicMock(widget=e))
+check(r == "break" and e.insert.call_args.args == ("insert", "http://b.fm/s"),
+      "pasting puts in the cleaned text only (Tk's own paste is skipped)")
+
 # song titles are taken out of the stream, the sound stays clean
 audio = bytes(range(256)) * 4                      # 1024 bytes of "audio"
 def block(title):

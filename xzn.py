@@ -1078,7 +1078,82 @@ def xzn_entry(parent, palette, textvariable=None, width=40):
                      bg=p["SUNKEN"], fg=p["WHITE"], insertbackground=p["WHITE"],
                      relief="flat", bd=0, highlightthickness=0, font=FONT_UI)
     entry.pack(padx=6, pady=3, fill="x", expand=True)
+    entry.bind("<<Paste>>", _entry_paste)
+    entry.bind("<Button-3>", lambda e, pal=p: _entry_menu(e, pal))
+    if IS_MAC:
+        entry.bind("<Button-2>", lambda e, pal=p: _entry_menu(e, pal))
     return wrap, entry
+
+
+def clean_pasted(text):
+    """Copied text for a one-line field: line breaks, tabs and spaces
+    at the ends (common when copying from a web page or an editor)
+    removed, so the field shows exactly what will be used."""
+    return " ".join(str(text or "").split())
+
+
+def _entry_paste(event):
+    e = event.widget
+    try:
+        text = clean_pasted(e.clipboard_get())
+    except Exception:
+        return "break"                  # nothing (or no text) to paste
+    try:
+        if e.selection_present():
+            e.delete("sel.first", "sel.last")
+    except Exception:
+        pass
+    try:
+        e.insert("insert", text)
+        e.xview(e.index("insert"))      # keep the cursor in view
+    except Exception:
+        _log_swallowed()
+    return "break"
+
+
+def _entry_menu(event, palette):
+    """Right-click in a text field: cut / copy / paste / select all."""
+    e = event.widget
+    p = palette
+    try:
+        e.focus_force()
+    except Exception:
+        pass
+    m = tk.Menu(e, tearoff=0, bg=p["PANEL"], fg=p["WHITE"], activebackground=p["ACCENT"],
+                activeforeground=p["WHITE"], bd=1, relief="flat", font=FONT_UI)
+    has_sel = False
+    try:
+        has_sel = e.selection_present()
+    except Exception:
+        pass
+    def back():
+        """The keyboard goes back to the field when the menu closes, however
+        it closes (an item, a click elsewhere, Esc)."""
+        try:
+            if e.winfo_exists():
+                e.focus_force()
+        except Exception:
+            pass
+
+    def do(action):
+        def run():
+            back()
+            action()
+        return run
+    m.add_command(label="Cut", state="normal" if has_sel else "disabled",
+                  command=do(lambda: e.event_generate("<<Cut>>")))
+    m.add_command(label="Copy", state="normal" if has_sel else "disabled",
+                  command=do(lambda: e.event_generate("<<Copy>>")))
+    m.add_command(label="Paste", command=do(lambda: e.event_generate("<<Paste>>")))
+    m.add_separator()
+    m.add_command(label="Select all",
+                  command=do(lambda: (e.selection_range(0, "end"), e.icursor("end"))))
+    m.bind("<Unmap>", lambda ev: e.after(10, back))
+    try:
+        m.tk_popup(event.x_root, event.y_root)
+    finally:
+        m.grab_release()
+    return "break"
 
 
 def _wclass(w):
@@ -8270,8 +8345,8 @@ class RadioWindow:
         self.form.pack_forget()
 
     def save(self):
-        url = self.url_var.get().strip()
-        name = self.name_var.get().strip()
+        url = clean_pasted(self.url_var.get()).replace(" ", "")
+        name = clean_pasted(self.name_var.get())
         if not is_stream_url(url):
             self.form_hint.config(text="The address has to start with http:// or https://",
                                   fg=self.palette["ERR"])
